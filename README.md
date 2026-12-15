@@ -1,6 +1,6 @@
 # FixStock
 
-手机维修行业进销存桌面系统（Rust + egui/eframe + SQLite）。
+手机维修行业进销存桌面系统（Rust + GPUI Kit + SQLite）。
 
 ## 运行
 
@@ -18,4 +18,4 @@ cargo run
 
 默认数据库位于系统应用数据目录（Windows: `%APPDATA%\FixStock\fixstock.db`），WAL 模式，每日自动备份到 `backups/`。
 
-中文字体优先加载系统字体（Windows 微软雅黑 / macOS PingFang / Linux Noto Sans CJK），若系统无中文字体则使用 egui 默认字体。
+界面基于 GPUI Kit 1.0（依赖自带配套的 GPUI 0.3 运行时），中文字体与输入法由系统平台渲染层处理。

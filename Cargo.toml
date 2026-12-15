@@ -4,8 +4,7 @@ version = "1.0.0"
 edition = "2021"
 
 [dependencies]
-eframe = { version = "0.31.1", features = ["default", "persistence"] }
-egui = "0.31.1"
+gpui-kit = "1.0.0"
 rusqlite = { version = "0.32", features = ["bundled", "chrono", "serde_json"] }
 r2d2 = "0.8"
 r2d2_sqlite = "0.25"

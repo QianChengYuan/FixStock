@@ -1,9 +1,7 @@
 use crate::db::SqlitePool;
 use crate::domain::*;
-use crate::error::{AppError, Result};
+use crate::error::Result;
 use crate::service;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
 
 #[derive(Clone, Debug)]
 pub enum Task {
@@ -171,39 +169,20 @@ pub struct TaskResult {
 }
 
 pub struct Backend {
-    tx: Sender<(u64, Task)>,
-    rx: Receiver<TaskResult>,
-    next: AtomicU64,
+    pool: SqlitePool,
 }
 
 impl Backend {
-    pub fn send(&self, task: Task) -> Result<()> {
-        let id = self.next.fetch_add(1, Ordering::SeqCst);
-        self.tx
-            .send((id, task))
-            .map_err(|e| AppError::msg(e.to_string()))?;
-        Ok(())
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
     }
-    pub fn try_recv(&self) -> std::result::Result<TaskResult, mpsc::TryRecvError> {
-        self.rx.try_recv()
-    }
-}
 
-pub fn spawn_backend(pool: SqlitePool, ctx: egui::Context) -> Backend {
-    let (task_tx, task_rx) = mpsc::channel::<(u64, Task)>();
-    let (res_tx, res_rx) = mpsc::channel::<TaskResult>();
-    std::thread::spawn(move || {
-        while let Ok((id, task)) = task_rx.recv() {
-            let result = handle(&pool, task).map_err(|e| e.to_string());
-            if res_tx.send(TaskResult { id, result }).is_ok() {
-                ctx.request_repaint();
-            }
+    /// 本地 SQLite 操作很快，同步执行可避免跨线程 repaint 与异步状态同步
+    pub fn execute(&self, task: Task) -> TaskResult {
+        TaskResult {
+            id: 0,
+            result: handle(&self.pool, task).map_err(|e| e.to_string()),
         }
-    });
-    Backend {
-        tx: task_tx,
-        rx: res_rx,
-        next: AtomicU64::new(1),
     }
 }
 
