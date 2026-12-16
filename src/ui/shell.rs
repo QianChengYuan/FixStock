@@ -748,7 +748,11 @@ impl App {
                 .text_color(p.muted),
             )
             .child(div().flex_1())
-            .child(Label::new("v1.0.0").text_size(px(11.)).text_color(p.muted))
+            .child(
+                Label::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                    .text_size(px(11.))
+                    .text_color(p.muted),
+            )
     }
     // -- toast --------------------------------------------------------------
 

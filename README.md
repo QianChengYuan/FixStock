@@ -12,10 +12,23 @@ cargo run
 
 ## 功能范围
 
-当前实现覆盖开发文档的核心闭环：客户/设备/配件档案、机型字典、移动加权平均库存、采购入库与退货、维修工单（报价/领料/退料/收款/退款/质保）、零售收银（混合支付/赊账/退货/作废）、权限、报表、备份恢复。
+当前实现覆盖开发文档的核心闭环：客户/设备/配件档案、机型字典、移动加权平均库存、采购入库与退货、维修工单（报价/领料/退料/收款/退款/质保）、零售收银（混合支付/赊账/退货/作废）、权限、报表、备份与在线升级。
 
 ## 数据
 
-默认数据库位于系统应用数据目录（Windows: `%APPDATA%\FixStock\fixstock.db`），WAL 模式，每日自动备份到 `backups/`。
+默认数据目录为软件安装目录（可执行文件所在目录），数据库为 `fixstock.db`，WAL 模式，每日自动备份到 `backups/`。可在“设置 → 数据位置”自定义数据目录并迁移数据库（重启后生效）；配置保存在安装目录的 `fixstock.config`，登录密码使用 Windows DPAPI 加密保存。
+
+## 在线升级
+
+发布仓库：<https://github.com/QianChengYuan/FixStock>。
+
+- 设置页“软件更新”可检查最新 Release，下载 `FixStock.exe` 并校验 `.sha256` 后自动替换并重启。
+- 命令行诊断：`FixStock.exe --version`、`FixStock.exe --check-update`、`FixStock.exe --download-update <目录>`。
+- 发布新版本：修改 `Cargo.toml` 版本号并提交，打 tag（如 `v1.0.1`）并推送，GitHub Actions 会自动构建并发布 Release 附件 `FixStock.exe` 与 `FixStock.exe.sha256`。
+
+```bash
+git tag v1.0.1
+git push origin v1.0.1
+```
 
 界面基于 GPUI Kit 1.0（依赖自带配套的 GPUI 0.3 运行时），中文字体与输入法由系统平台渲染层处理。

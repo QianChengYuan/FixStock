@@ -6,3 +6,4 @@ pub mod repo;
 pub mod service;
 pub mod task;
 pub mod ui;
+pub mod update;

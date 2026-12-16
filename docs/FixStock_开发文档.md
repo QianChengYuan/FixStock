@@ -5,7 +5,8 @@
 **项目代号**：`FixStock`
 **版本**：v1.0
 **文档类型**：系统设计与开发文档
-**技术栈**：Rust + egui/eframe + SQLite
+**技术栈**：Rust + GPUI Kit（`gpui-kit` 1.0）+ SQLite
+**实现状态**：已按当前代码同步（GPUI Kit 桌面界面、同步 Task 桥接、Windows 图标资源嵌入、可配置数据目录、DPAPI 加密记住密码、GitHub Releases 在线升级）
 
 ---
 
@@ -105,7 +106,7 @@
 - F1.1 工单创建：客户选择/新建、设备登记（品牌与机型从机型字典选择、IMEI/序列号、颜色、外观照片路径——v1.0 仅记录照片路径作为附件，维修前后对比图见 v2.0）、故障描述、附件
 - F1.2 状态流转：待检测 → 检测中 → 待确认报价 → 维修中 → 待取机 → 已完成 / 已取消 / 无法修复 / 转寄修
 - F1.3 报价明细：独立存储于 `repair_quote_items`，工时费 + 配件费，支持行折扣/整单折扣；定金写入 `payments`（`kind='deposit'`），不改变工单状态
-- F1.4 领料与退料：领料记录独立存储于 `repair_part_usages`（不覆盖报价明细），正常领料扣库存并按移动加权成本计入工单；支持"自带件"（不扣库存、成本 0）与"质保免单"（`charge_type`）；支持退料（`IN_REPAIR_RETURN`，按原领料成本回库并冲减 `parts_cost`）
+- F1.4 领料与退料：领料记录独立存储于 `repair_part_usages`（不覆盖报价明细），正常领料扣库存并按移动加权成本计入工单；支持"自带件"（不扣库存、成本 0）与"质保免单"（`charge_type`）；支持退料（`IN_REPAIR_RETURN`，按原领料成本回库并冲减 `parts_cost`）；支持修改已领配件（`replace_consumed_part`：旧领料剩余数量按原成本退回库存，新配件按当前均价出库，同一事务内更新领料记录与工单 `parts_cost`，仅限待确认报价/维修中状态）
 - F1.5 进度日志：每次状态变更记录操作人与时间
 - F1.6 打印：维修接机单（客户联）、取机单（含质保条款）
 - F1.7 质保：全额收款并完成工单（进入已完成）后生成保修期（默认 90 天，可配置），支持保修期内二次维修免单登记（`charge_type='warranty_free'`）
@@ -145,8 +146,9 @@
 **F7 系统设置**
 - F7.1 门店信息（打印抬头、Logo）
 - F7.2 用户与角色权限
-- F7.3 数据备份/恢复（每日自动备份，保留 7 份；常驻运行也按周期触发）
+- F7.3 数据备份与数据目录：启动时自动检查备份（超过 24 小时自动备份，保留最近 7 份）；设置页支持立即备份，以及自定义数据目录并迁移数据库（重启后生效）
 - F7.4 主题切换、单号前缀、税率（税率仅作为打印/报表展示参数，v1.0 不参与金额计算，含税计算列入 v1.1）
+- F7.5 在线升级：通过 GitHub Releases（`QianChengYuan/FixStock`）检查最新版本，下载 `FixStock.exe`、校验 `.sha256` 后替换当前程序并重启；升级仅替换可执行文件，保留数据库、配置与备份
 
 ### 2.4 非功能需求
 
@@ -155,7 +157,7 @@
 | 性能   | 10 万条工单/流水下列表首屏渲染 < 100ms；查询 < 200ms；启动 < 1s |
 | 可靠性 | 所有写操作事务化；异常退出不损坏数据库（WAL 模式）           |
 | 可用性 | 核心操作（开单、领料、收银）≤ 3 次点击；支持全键盘操作       |
-| 兼容性 | Windows 10+、macOS 12+、Linux x86_64；窗口最小 1280×800，支持 100%–200% DPI |
+| 兼容性 | Windows 10+（当前主目标平台，图标与 DPAPI 在 Windows 下生效）；窗口默认 1520×900，最小 1400×820，支持高 DPI |
 | 数据量 | 单店 5 年数据 < 2GB                                          |
 | 中文   | 界面全中文，支持中文输入法（IME 正确提交/取消）              |
 
@@ -165,43 +167,44 @@
 
 ### 3.1 GUI 框架对比
 
+项目初期评估以 egui/eframe 为主选，实际实现已迁移为 **GPUI Kit（`gpui-kit` 1.0）**：基于 GPU 的保留模式桌面 UI 框架，提供输入框、按钮、标签、滚动容器等组件，支持自定义主题色板、圆角卡片、渐变与响应式布局，满足现代桌面观感与单二进制分发需求。
+
 | 框架              | 渲染模型             | 现代观感           | 表格/表单能力                       | 中文/IME                | 生态成熟度         | 结论                         |
 | ----------------- | -------------------- | ------------------ | ----------------------------------- | ----------------------- | ------------------ | ---------------------------- |
-| **egui / eframe** | 即时模式             | 高（易自定义主题） | 中上（`egui_extras::TableBuilder`） | 好（加载 CJK 字体即可） | 高，更新活跃       | ✅ **主选**                   |
+| **gpui-kit**      | GPU 保留模式         | 高（完全自绘主题） | 好（组件库 + 自绘元素）             | 好                      | 成长中             | ✅ **当前采用**               |
+| egui / eframe     | 即时模式             | 高（易自定义主题） | 中上（`egui_extras::TableBuilder`） | 好（加载 CJK 字体即可） | 高，更新活跃       | 早期评估方案                 |
 | iced              | 保留模式（Elm 架构） | 高                 | 中                                  | 好                      | 中，API 变动较多   | 备选                         |
 | Slint             | 声明式 DSL           | 高                 | 好                                  | 好                      | 中，商用需注意授权 | 备选                         |
 | Tauri + Web       | WebView              | 最高               | 最好                                | 最好                    | 高                 | 需前端技能，包体积大、内存高 |
-| GPUI              | GPU 保留模式         | 高                 | 中                                  | 中                      | 早期，文档少       | 观察                         |
 
-**选型理由**：egui 即时模式让"状态即界面"的 CRUD 开发效率极高，无需处理复杂的数据绑定与组件生命周期；主题系统（`Visuals` + `Style`）可完全自定义圆角、间距、配色以达成现代观感；`TableBuilder` 配合虚拟滚动可承载万级数据；单二进制分发，符合门店轻部署需求。
+**选型理由**：GPUI Kit 采用 GPU 保留模式渲染，界面滚动与刷新流畅；`gpui-kit` 组件可直接定制配色与布局，搭配 `Palette` 实现深/浅色主题与青蓝渐变品牌风格；单二进制分发、启动快，符合门店轻部署需求。
 
-**已知短板与对策**：
-- 中文需手动加载字体 → 内置 `assets/fonts/NotoSansSC-Regular.ttf`（静态 glyf 字体，避免 CFF/可变字体的兼容问题），启动时 `FontDefinitions` 以 `Arc<FontData>` 注入。
-- 即时模式表格内联编辑体验弱 → 采用"行点击 → 右侧抽屉表单"的编辑模式，而非单元格内联编辑。
-- 复杂表单校验 → 自建 `FormState` 校验器，字段级错误提示。
+**当前实现要点**：
+- 界面全部使用 `gpui-kit` 组件与自绘元素（`div`、`Label`、`Button`、`Input` 等），中文字体由框架默认字体链渲染。
+- 表格采用自绘表头/行组件（`table_header`、`table_row`、`text_cell` 等），列表放在可滚动容器中。
+- 表单输入集中由 `App.inputs: HashMap<String, Entity<InputState>>` 管理，静态输入框在 `FIELDS` 中注册，支持默认值、占位符、密码掩码与回车事件订阅。
 
 ### 3.2 其他依赖
 
 | 用途          | Crate                                         | 说明                                      |
 | ------------- | --------------------------------------------- | ----------------------------------------- |
-| GUI           | `eframe` / `egui` 0.31                        | 含 `egui_extras`（表格、日期选择、图片）  |
-| 图表          | `egui_plot` 0.31                              | 营收趋势；状态分布用柱状图（egui_plot 无内置饼/环图） |
-| 数据库        | `rusqlite` + `r2d2_sqlite`（bundled）         | 同步 API 简单，连接池避免占用 UI 线程     |
-| 后台任务      | `std::thread` + `std::sync::mpsc`             | 单个后台 DB 线程串行执行，结果经 channel 回传并调用 `ctx.request_repaint()` |
-| 序列化        | `serde` / `serde_json`                        | 配置、导出                                |
-| 时间          | `chrono`                                      | 本地时区、日期计算                        |
+| GUI           | `gpui-kit` 1.0.0                              | GPUI 组件库与桌面平台封装                 |
+| 数据库        | `rusqlite` 0.32 + `r2d2` + `r2d2_sqlite` 0.25  | bundled SQLite，连接池 `max_size(4)`      |
+| 时间          | `chrono`                                      | 本地时区、日期计算与导出时间戳            |
 | 金额          | `rust_decimal`                                | 仅用于金额文本解析/格式化；落库为整数（分 / 万分之一元） |
-| 密码哈希      | `argon2` + `rand`                             | 用户密码哈希与随机盐                      |
-| 日志          | `tracing` + `tracing-subscriber`              | 滚动文件日志                              |
-| 单号/ID       | `uuid`                                        | 内部主键用 UUIDv7，业务单号用序列         |
-| CSV 导出      | `csv`                                         | 报表导出                                  |
-| 打印          | `askama` + `open`                             | HTML 模板渲染后调用系统浏览器/打印命令    |
-| 配置          | `figment` 或自写 `settings` 表                | 门店设置存库，用户偏好存配置文件          |
-| 图标          | 内置 SVG/字体图标                             | 不引入额外图标 crate                      |
+| 主键/ID       | `uuid`（v7）                                  | 内部主键使用 UUIDv7                       |
+| 密码哈希      | `argon2`                                      | 用户密码 Argon2 加盐哈希                  |
+| 日志          | `tracing` + `tracing-subscriber`              | 启动日志与自动备份告警                    |
+| 错误处理      | `thiserror`                                   | `AppError` 统一错误类型                   |
+| 资源嵌入      | `embed-resource` 3.0（build-dependency）      | Windows 下将 `assets/icon.ico` 编入可执行文件 |
+| 系统加密      | `windows-sys` 0.61（Windows target）          | 调用 DPAPI `CryptProtectData`/`CryptUnprotectData` 加密保存的登录密码 |
+| 网络请求      | `reqwest` 0.12（blocking + rustls）           | 访问 GitHub Releases API 与下载更新包     |
+| 摘要校验      | `sha2` 0.11                                   | 计算更新包 SHA-256 并与发布校验文件比对   |
+| JSON 解析     | `serde_json` 1                                | 解析 GitHub Release 响应                  |
 
 ### 3.3 `Cargo.toml` 骨架
 
-> 以下版本与第 7、9 节示例代码按 egui 0.31 API 对齐；实际以 `Cargo.lock` 锁定为准，升级 egui 时需按 release notes 同步校对。
+> 以下为当前实际依赖；具体版本以 `Cargo.lock` 锁定为准。
 
 ```toml
 [package]
@@ -210,26 +213,26 @@ version = "1.0.0"
 edition = "2021"
 
 [dependencies]
-eframe = { version = "0.31", features = ["default", "persistence"] }
-egui_extras = { version = "0.31", features = ["datepicker", "image"] }
-egui_plot = "0.31"
+gpui-kit = "1.0.0"
 rusqlite = { version = "0.32", features = ["bundled", "chrono", "serde_json"] }
 r2d2 = "0.8"
 r2d2_sqlite = "0.25"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 chrono = { version = "0.4", features = ["serde"] }
 rust_decimal = { version = "1", features = ["serde"] }
 uuid = { version = "1", features = ["v7", "serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-csv = "1"
-askama = "0.12"
-open = "5"
 argon2 = { version = "0.5", features = ["std"] }
-rand = "0.8"
-anyhow = "1"
 thiserror = "1"
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
+sha2 = "0.11"
+
+[build-dependencies]
+embed-resource = "3.0"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
 [profile.release]
 lto = true
@@ -246,145 +249,119 @@ opt-level = "z"
 
 ```
 ┌──────────────────────────────────────────────────────────┐
-│  表现层 (egui)                                            │
-│  App(壳) → 页面(Pages) → 组件(Widgets) → 主题/样式         │
-│  状态：UiState（当前页、选中项、弹窗、表单草稿）             │
+│  表现层 (gpui-kit)                                        │
+│  App（src/ui/mod.rs）→ pages / dialogs / shell / shared   │
+│  状态：state.rs 分组 UI 状态 + inputs 输入框实体映射        │
 └───────────────────────┬──────────────────────────────────┘
-                        │ Command / Query（消息）
+                        │ Task / ResultData
                         ▼
 ┌──────────────────────────────────────────────────────────┐
-│  应用层 (App Services)                                    │
-│  RepairService / InventoryService / PurchaseService /    │
-│  SaleService / ReportService / AuthService               │
+│  任务桥接层 (src/task.rs)                                  │
+│  Backend::execute(task) → handle(pool, task) → ResultData │
+│  职责：统一分发 UI 请求、权限校验入口、结果映射            │
+└───────────────────────┬──────────────────────────────────┘
+                        │ 函数调用
+                        ▼
+┌──────────────────────────────────────────────────────────┐
+│  应用层 (src/service.rs)                                  │
+│  维修/库存/采购/销售/报表/设置/用户/备份等业务函数          │
 │  职责：事务边界、业务规则校验、单号生成、审计日志             │
 └───────────────────────┬──────────────────────────────────┘
                         │ Repository / SQL
                         ▼
 ┌──────────────────────────────────────────────────────────┐
-│  数据访问层 (Repository)                                  │
-│  SqlitePool(后台线程) + 各 Repo 结构体                     │
+│  数据访问层 (src/repo.rs + src/db.rs)                      │
+│  各表查询/更新函数 + SqlitePool(r2d2 连接池 max_size=4)    │
 └───────────────────────┬──────────────────────────────────┘
                         ▼
 ┌──────────────────────────────────────────────────────────┐
-│  SQLite (WAL, 外键开启)                                   │
+│  SQLite (WAL, 外键开启, busy_timeout=5000ms)              │
 └──────────────────────────────────────────────────────────┘
 ```
 
-**并发模型**：UI 线程只做渲染与事件分发。所有 DB 调用封装为 `Task`，通过 `std::sync::mpsc::Sender<Task>` 发往**单个后台 DB 线程**串行执行（单写者模型，写操作天然串行化），完成后经 `Receiver<TaskResult>` 回传 UI；后台线程在发送结果后调用 `ctx.request_repaint()` 唤醒 UI，UI 在 `update()` 中排空 `try_recv()` 并更新界面。单店场景不引入 tokio 运行时；若后续出现多终端/多写者，再在事务上启用 `BEGIN IMMEDIATE` 或迁移数据库。
-
-```
-UI 线程 ──(Task)──▶ 单后台 DB 线程 ──(SQL/事务)──▶ SQLite
-   ▲                                             │
-   └────(TaskResult via mpsc + request_repaint)──┘
-```
+**并发模型**：本地 SQLite 操作耗时很短，为避免跨线程 repaint 与异步状态同步的复杂度，当前实现中 `App::send(task)` 直接在 UI 线程调用 `Backend::execute(task)`（同步执行 `handle()`），随后立即 `apply_result()` 更新界面并 `cx.notify()`。连接池由 `r2d2` 管理（最大 4 连接），写操作事务使用 `TransactionBehavior::Immediate` 并进行库存与状态校验；单店单进程场景下不会出现并发写入冲突。若后续引入多终端或耗时报表，再将 `Backend` 迁移为后台线程 + 消息通道。
 
 ### 4.2 目录结构
 
 ```
 fixstock/
 ├── Cargo.toml
+├── Cargo.lock
+├── .github/workflows/release.yml  # tag v* 触发自动构建并发布 GitHub Release
+├── build.rs                # Windows 图标资源嵌入（资源编号 1）与 8MB 线程栈
 ├── assets/
-│   ├── fonts/NotoSansSC-Regular.ttf
-│   ├── icons/            # 图标
-│   └── templates/        # 打印模板 HTML
+│   ├── icon.png            # 256px 应用图标
+│   ├── icon-1024.png       # 1024px 高清图标
+│   └── icon.ico            # Windows 多尺寸图标（16/24/32/48/64/128/256）
 ├── migrations/
 │   ├── 001_init.sql
 │   ├── 002_indexes.sql
-│   └── 003_seed.sql
+│   ├── 003_seed.sql
+│   ├── 004_design_extend.sql
+│   ├── 005_design_seed.sql
+│   └── 006_part_sequence.sql
 ├── src/
-│   ├── main.rs           # 启动、日志、数据库初始化、eframe 启动
-│   ├── app.rs            # App 结构与 update 主循环
-│   ├── theme.rs          # 颜色、字体、间距、圆角、Visuals
-│   ├── components/       # 可复用控件
-│   │   ├── mod.rs
-│   │   ├── sidebar.rs
-│   │   ├── topbar.rs
-│   │   ├── data_table.rs
-│   │   ├── drawer.rs
-│   │   ├── modal.rs
-│   │   ├── toast.rs
-│   │   ├── form.rs       # 表单字段与校验
-│   │   ├── stat_card.rs
-│   │   └── status_badge.rs
-│   ├── pages/
-│   │   ├── mod.rs
-│   │   ├── dashboard.rs
-│   │   ├── repair.rs     # 工单列表 + 详情 + 新建向导
-│   │   ├── inventory.rs
-│   │   ├── purchase.rs
-│   │   ├── sale.rs
-│   │   ├── customer.rs
-│   │   ├── report.rs
-│   │   └── settings.rs
-│   ├── domain/           # 领域模型
-│   │   ├── mod.rs
-│   │   ├── repair.rs
-│   │   ├── part.rs
-│   │   ├── order.rs
-│   │   └── money.rs
-│   ├── service/          # 应用服务
-│   │   ├── mod.rs
-│   │   ├── repair_service.rs
-│   │   ├── inventory_service.rs
-│   │   ├── purchase_service.rs
-│   │   ├── sale_service.rs
-│   │   ├── report_service.rs
-│   │   └── auth_service.rs
-│   ├── repo/             # 数据访问
-│   │   ├── mod.rs
-│   │   ├── db.rs         # 连接池、迁移执行
-│   │   ├── part_repo.rs
-│   │   ├── stock_repo.rs
-│   │   ├── repair_repo.rs
-│   │   ├── order_repo.rs
-│   │   └── customer_repo.rs
-│   ├── task.rs           # 任务通道、后台 DB 线程
-│   ├── print.rs          # 打印模板渲染与调用
-│   └── util/
-│       ├── seq.rs        # 单号生成
-│       ├── export.rs     # CSV 导出
-│       └── backup.rs     # 备份/恢复
+│   ├── main.rs             # 启动、日志、读取配置、数据库初始化、打开窗口
+│   ├── lib.rs              # 模块导出
+│   ├── config.rs           # fixstock.config 读写、DPAPI 密码加解密
+│   ├── db.rs               # 数据目录、连接池、迁移执行、默认管理员、密码哈希
+│   ├── domain.rs           # 领域模型、枚举、金额与输入校验
+│   ├── repo.rs             # 数据访问函数与库存流水/冲销
+│   ├── service.rs          # 业务服务（工单/库存/采购/销售/报表/设置等）
+│   ├── task.rs             # Task / ResultData / Backend 同步任务桥接
+│   ├── update.rs           # GitHub Releases 检查、下载校验与替换重启
+│   ├── error.rs            # AppError 定义
+│   └── ui/
+│       ├── mod.rs          # App 结构、Palette、send/apply_result、输入框管理
+│       ├── state.rs        # SessionUi/RepairUi/InventoryUi 等分组状态
+│       ├── model.rs        # 表单行模型与 FIELDS 静态输入框注册表
+│       ├── shared.rs       # 通用组件（panel、表格、按钮、分页等）
+│       ├── shell.rs        # 登录页、主壳、侧边栏、顶栏
+│       ├── pages/          # 各业务页面模块
+│       └── dialogs/        # 各类弹窗（维修、报价、领料收款、采购等）
+├── docs/                   # 开发文档、数据库设计、界面规范
 └── tests/
-    ├── service_tests.rs
-    └── inventory_cost_tests.rs
+    └── integration_tests.rs
 ```
 
-### 4.3 任务通道设计
+### 4.3 任务桥接设计
 
 ```rust
-// src/task.rs
+// src/task.rs（节选）
 pub enum Task {
-    QueryParts { keyword: String, page: usize },
-    CreateRepairOrder { draft: RepairDraft },
-    ConsumeParts { order_id: String, items: Vec<ConsumeItem> },
+    Login { username: String, password: String },
+    LoadModels,
+    ListParts { keyword: String },
+    CreateRepair { auth: AuthContext, draft: RepairDraft },
+    ConsumeParts { auth: AuthContext, id: String, items: Vec<ConsumeItem> },
+    ReplaceConsume { auth: AuthContext, id: String, usage_id: String, item: ConsumeItem },
+    Backup { auth: AuthContext },
+    MigrateDataDir { auth: AuthContext, dir: String },
     // ...
 }
 
-pub enum TaskResult {
-    PartsLoaded(Vec<PartView>),
-    RepairOrderCreated(RepairOrderView),
-    Err(String),
+pub enum ResultData {
+    LoggedIn(AuthContext),
+    Models(Vec<Model>),
+    Parts(Vec<PartRow>),
+    Text(String),
+    Unit,
+    // ...
 }
 
-pub struct Backend {
-    tx: std::sync::mpsc::Sender<Task>,
-    rx: std::sync::mpsc::Receiver<TaskResult>,
-}
-```
+pub struct Backend { pool: SqlitePool }
 
-UI 在 `update()` 中：
-
-```rust
-while let Ok(res) = self.backend.rx.try_recv() {
-    match res {
-        TaskResult::PartsLoaded(v) => self.inventory.rows = v,
-        TaskResult::Err(e) => self.toast.error(e),
-        _ => {}
+impl Backend {
+    pub fn execute(&self, task: Task) -> TaskResult {
+        TaskResult {
+            id: 0,
+            result: handle(&self.pool, task).map_err(|e| e.to_string()),
+        }
     }
 }
 ```
 
-> 注意：后台线程必须在 `send` 成功后调用 `ctx.request_repaint()`（`egui::Context` 为 `Clone + Send`，启动后传克隆给后台线程），否则 UI 空闲时不会进入 `update()`，任务结果会滞留到下一次鼠标/键盘事件。所有任务由单一后台线程串行处理，写事务统一使用 `TransactionBehavior::Immediate`（见 9.4）。
+UI 侧通过 `App::send(task)` 发送任务，`apply_result` 按 `ResultData` 变体写入 `self.data` / 页面状态 / toast，并重新发送 `refresh()` 所需的查询任务。部分需要权限的任务在 `handle` 中先调用 `auth.require(Permission::X)?`，其余由服务函数内部校验；错误统一转为 toast 文案返回给用户。
 
 ---
 
@@ -849,6 +826,7 @@ impl RepairService {
     pub fn add_deposit(&self, auth: &AuthContext, id: &str, amount: i64, method: PaymentMethod, operator: &str) -> Result<()>;
     pub fn consume_parts(&self, auth: &AuthContext, id: &str, items: Vec<ConsumeItem>, operator: &str) -> Result<()>;
     pub fn return_parts(&self, auth: &AuthContext, id: &str, items: Vec<ReturnItem>, operator: &str) -> Result<()>;
+    pub fn replace_consumed_part(&self, auth: &AuthContext, order_id: &str, usage_id: &str, item: ConsumeItem) -> Result<()>; // 修改已领配件
     pub fn finish(&self, auth: &AuthContext, id: &str, final_fee: i64) -> Result<()>;
     pub fn cancel(&self, auth: &AuthContext, id: &str, reason: &str, operator: &str) -> Result<()>;
     pub fn pay(&self, auth: &AuthContext, id: &str, amount: i64, method: PaymentMethod, operator: &str) -> Result<()>;
@@ -1102,83 +1080,50 @@ impl PurchaseService {
 
 ### 7.5 主题实现骨架
 
-```rust
-// src/theme.rs
-use egui::{Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle};
+界面配色由 `src/ui/mod.rs` 中的 `Palette` 管理，按 `App.dark` 在深/浅色两套色值间切换；所有页面通过 `Palette::new(self.dark)` 获取语义色，不在组件内硬编码颜色。
 
-pub struct Palette {
-    pub is_dark: bool,
-    pub bg: Color32,
-    pub surface: Color32,
-    pub border: Color32,
-    pub text: Color32,
-    pub text_muted: Color32,
-    pub primary: Color32,
-    pub success: Color32,
-    pub warning: Color32,
-    pub danger: Color32,
+```rust
+// src/ui/mod.rs（节选）
+#[derive(Clone, Copy)]
+pub(crate) struct Palette {
+    ink: Hsla,      // 深墨蓝（侧栏/品牌背景）
+    primary: Hsla,  // 主色 #2563eb（深色 #3b82f6）
+    cyan: Hsla,     // 青色强调 #06b6d4
+    success: Hsla,
+    warning: Hsla,
+    danger: Hsla,
+    bg: Hsla,       // 页面背景
+    surface: Hsla,  // 卡片/面板背景
+    border: Hsla,   // 描边
+    text: Hsla,
+    muted: Hsla,    // 次要文字
+    soft: Hsla,     // 选中/浅底强调
 }
 
 impl Palette {
-    pub fn light() -> Self { /* 见 7.1，is_dark: false */ }
-    pub fn dark() -> Self { /* 见 7.1，is_dark: true */ }
-}
-
-pub fn apply(ctx: &egui::Context, p: &Palette) {
-    let mut visuals = if p.is_dark { egui::Visuals::dark() } else { egui::Visuals::light() };
-    visuals.panel_fill = p.bg;
-    visuals.window_fill = p.surface;
-    visuals.extreme_bg_color = p.surface;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, p.text);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, p.text);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
-    visuals.widgets.active.corner_radius = CornerRadius::same(8);
-    visuals.selection.bg_fill = p.primary.gamma_multiply(0.18);
-    visuals.selection.stroke = Stroke::new(1.0, p.primary);
-    // 不设置 visuals.override_text_color：它会覆盖语义色文字，状态/警告文本请显式着色
-
-    let mut style = (*ctx.style()).clone();
-    style.visuals = visuals;
-    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-    style.spacing.button_padding = egui::vec2(12.0, 6.0);
-    style.text_styles = [
-        (TextStyle::Heading, FontId::new(20.0, FontFamily::Proportional)),
-        (TextStyle::Body,    FontId::new(14.0, FontFamily::Proportional)),
-        (TextStyle::Button,  FontId::new(14.0, FontFamily::Proportional)),
-        (TextStyle::Small,   FontId::new(12.0, FontFamily::Proportional)),
-    ].into();
-    ctx.set_style(style);
-}
-
-pub fn install_fonts(ctx: &egui::Context) {
-    use std::sync::Arc;
-    let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert(
-        "noto_sc".into(),
-        Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/NotoSansSC-Regular.ttf"))),
-    );
-    fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "noto_sc".into());
-    fonts.families.entry(FontFamily::Monospace).or_default().push("noto_sc".into());
-    ctx.set_fonts(fonts);
+    fn new(dark: bool) -> Self {
+        if dark {
+            Self {
+                ink: color(0x0b1220), primary: color(0x3b82f6), cyan: color(0x22d3ee),
+                success: color(0x34d399), warning: color(0xfbbf24), danger: color(0xf87171),
+                bg: color(0x111827), surface: color(0x1e293b), border: color(0x334155),
+                text: color(0xe2e8f0), muted: color(0x94a3b8), soft: color(0x1e3a8a),
+            }
+        } else {
+            Self {
+                ink: color(0x0f172a), primary: color(0x2563eb), cyan: color(0x06b6d4),
+                success: color(0x10b981), warning: color(0xf59e0b), danger: color(0xef4444),
+                bg: color(0xf6f8fb), surface: color(0xffffff), border: color(0xe5e9f0),
+                text: color(0x0f172a), muted: color(0x64748b), soft: color(0xeff6ff),
+            }
+        }
+    }
 }
 ```
 
-**卡片容器辅助函数**：
-
-```rust
-pub fn card<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> R {
-    egui::Frame::new()
-        .fill(p.surface)
-        .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(egui::Margin::same(16))
-        .show(ui, add).inner
-}
-```
+- 通用容器与组件辅助函数集中在 `src/ui/shared.rs`（如 `panel`、`page_title`、`table_header`、`table_row`、`pill`、`placeholder`、`toast_banner` 等）。
+- 登录页品牌区使用 `linear_gradient` 实现深墨蓝到青蓝渐变；应用图标为 `assets/icon.png` / `assets/icon.ico`（青蓝渐变底 + 手机 + 对勾/扳手徽标），Windows 窗口/任务栏图标由可执行文件内嵌资源加载。
+- 主题切换仅需修改 `App.dark` 并 `cx.notify()`；用户输入控件样式由 `gpui-kit` 组件统一渲染。
 
 ### 7.6 交互细节
 
@@ -1260,6 +1205,7 @@ pub fn card<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> R {
 | 采购退货 | `OUT_RETURN`      | 按原采购单价扣减数量与金额（不按当前均价）                   |
 | 工单领料 | `OUT_REPAIR`      | 按均价出，计入工单 `parts_cost`（清空库存时按剩余金额出库）  |
 | 工单退料 | `IN_REPAIR_RETURN`| 按原领料成本回库，冲减工单 `parts_cost`                      |
+| 工单改料 | `IN_REPAIR_RETURN` + `OUT_REPAIR` | 旧领料剩余数量按原成本回库，新配件按当前均价出库，重算工单 `parts_cost` |
 | 零售出库 | `OUT_SALE`        | 按均价出，计入销售成本                                       |
 | 零售退货 | `IN_SALE_RETURN`  | 按原销售成本回库                                             |
 | 盘点调整 | `ADJUST`          | 盈：按当前均价入；亏：按均价出                               |
@@ -1275,9 +1221,10 @@ pub fn card<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> R {
 ### 9.1 数据库初始化与迁移
 
 ```rust
-// src/repo/db.rs
-pub fn init_pool(db_path: &Path) -> Result<SqlitePool> {
-    let manager = r2d2_sqlite::SqliteConnectionManager::file(db_path)
+// src/db.rs
+pub fn init_pool(path: &Path) -> Result<SqlitePool> {
+    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
+    let manager = r2d2_sqlite::SqliteConnectionManager::file(path)
         .with_init(|c| {
             c.execute_batch(
                 "PRAGMA journal_mode=WAL;
@@ -1288,35 +1235,24 @@ pub fn init_pool(db_path: &Path) -> Result<SqlitePool> {
         });
     let pool = r2d2::Pool::builder().max_size(4).build(manager)?;
     run_migrations(&pool)?;
+    ensure_admin(&pool)?;
     Ok(pool)
 }
 
-fn run_migrations(pool: &SqlitePool) -> Result<()> {
-    let conn = pool.get()?;
-    conn.execute_batch("CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);")?;
-    for (ver, sql) in MIGRATIONS {
-        let applied: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=?1)",
-            [ver], |r| r.get(0))?;
-        if !applied {
-            let tx = conn.unchecked_transaction()?;
-            tx.execute_batch(sql)?;
-            tx.execute("INSERT INTO schema_migrations VALUES(?1, ?2)",
-                rusqlite::params![ver, now_str()])?;
-            tx.commit()?;
-        }
-    }
-    Ok(())
-}
-
 const MIGRATIONS: &[(i64, &str)] = &[
-    (1, include_str!("../../migrations/001_init.sql")),
-    (2, include_str!("../../migrations/002_indexes.sql")),
-    (3, include_str!("../../migrations/003_seed.sql")),
+    (1, include_str!("../migrations/001_init.sql")),
+    (2, include_str!("../migrations/002_indexes.sql")),
+    (3, include_str!("../migrations/003_seed.sql")),
+    (4, include_str!("../migrations/004_design_extend.sql")),
+    (5, include_str!("../migrations/005_design_seed.sql")),
+    (6, include_str!("../migrations/006_part_sequence.sql")),
 ];
 ```
 
-> `003_seed.sql` 只写机型字典等基础数据；默认管理员在首次启动时由应用运行时生成 Argon2 密码哈希并写入 `users`，迁移脚本中不保留固定密码哈希。
+> - `001_init` / `002_indexes` 建立核心业务表与索引；`003_seed` 写入机型字典等基础数据。
+> - `004_design_extend` / `005_design_seed` 扩展界面设计涉及的字段与基础资料；`006_part_sequence` 增加配件序列相关支持。
+> - 默认管理员在首次启动时由 `ensure_admin` 创建（`admin` / `admin123`，运行时生成 Argon2 密码哈希写库），可在设置页修改密码；迁移脚本中不保留固定密码哈希。
+
 ### 9.2 金额类型
 
 ```rust
@@ -1345,7 +1281,7 @@ pub fn fmt_money(cents: i64) -> String {
 ### 9.3 库存事务（核心）
 
 ```rust
-// src/repo/stock_repo.rs
+// src/repo.rs（库存出入库与冲销）
 /// 读取库存：(数量, 均价[万分之一元], 库存金额[分])
 pub fn load_inventory(tx: &Transaction, part_id: &str) -> Result<(i64, i64, i64)> {
     tx.query_row(
@@ -1376,36 +1312,30 @@ pub fn apply_out(tx: &Transaction, part_id: &str, qty: i64,
 
 > 入库（`apply_in`）按 5.3 公式：入账金额 `in_amount = round_half_up(qty * unit_cost_4dp / 100)`，再重算 `avg_cost = round_half_up(new_amount * 100 / new_qty)`；`insert_move` 需返回新生成的 `stock_moves.id` 供冲销与领料记录关联。
 
-### 9.4 后台任务与 UI 通信
+### 9.4 任务桥接与 UI 交互
 
 ```rust
 // src/task.rs
-pub fn spawn_backend(pool: SqlitePool, ctx: egui::Context) -> (Sender<Task>, Receiver<TaskResult>) {
-    let (task_tx, task_rx) = std::sync::mpsc::channel::<Task>();
-    let (res_tx, res_rx) = std::sync::mpsc::channel::<TaskResult>();
+pub struct Backend { pool: SqlitePool }
 
-    std::thread::spawn(move || {
-        // 单后台 DB 线程串行执行全部任务：写操作天然串行，事务内仍需做业务校验
-        while let Ok(task) = task_rx.recv() {
-            let res = handle(task, &pool); // rusqlite 同步调用
-            if res_tx.send(res).is_ok() {
-                ctx.request_repaint(); // 唤醒 UI，即使当前没有输入事件
-            }
+impl Backend {
+    /// 本地 SQLite 操作很快，同步执行可避免跨线程 repaint 与异步状态同步
+    pub fn execute(&self, task: Task) -> TaskResult {
+        TaskResult {
+            id: 0,
+            result: handle(&self.pool, task).map_err(|e| e.to_string()),
         }
-    });
-    (task_tx, res_rx)
+    }
+}
+
+// src/ui/mod.rs
+pub(crate) fn send(&mut self, task: Task) {
+    let result = self.backend.execute(task);
+    self.apply_result(result);
 }
 ```
 
-在 `App::update` 中排空结果：
-
-```rust
-while let Ok(res) = self.res_rx.try_recv() {
-    self.apply_result(res);
-}
-```
-
-> 结果到达后后台线程已调用 `ctx.request_repaint()`，UI 空闲时也会被唤醒并处理；任务队列为单线程 FIFO，超时/耗时查询（如报表）不会并发访问 SQLite。
+> 所有 UI 交互（按钮点击、回车提交、输入变化触发的刷新）先构造 `Task`，由 `Backend::execute` 在 UI 线程同步执行服务函数，再在 `apply_result` 中把 `ResultData` 写回界面状态并 `cx.notify()` 触发重绘。登录页账号/密码输入框订阅 `InputEvent::PressEnter`，回车与登录按钮共用 `submit_login` 逻辑。
 
 ### 9.5 打印
 
@@ -1414,19 +1344,30 @@ while let Ok(res) = self.res_rx.try_recv() {
 - 模板文件放 `assets/templates/`，支持门店在设置中替换 Logo 与抬头。
 - v1.0 验收口径为“生成正确的打印预览并调起系统打印流程”；静默直打（免弹窗）列入 v1.1。
 
-### 9.6 备份与恢复
+### 9.6 备份与数据目录
 
-- 启动时检查 `backups/` 中最近备份是否超过 24h；应用常驻期间由后台定时任务每 24h 触发一次，退出前若距上次备份 > 24h 也补一次。执行 `VACUUM INTO 'backups/fixstock_YYYYMMDD_HHMMSS.db'`（SQLite 3.27+ 原生备份，WAL 安全）。
-- 保留最近 7 份，超出删除最旧。
-- 恢复：校验目标文件 `PRAGMA integrity_check`，关闭连接池，替换主库文件并删除同目录遗留的 `-wal` / `-shm` 文件（避免旧 WAL 覆盖恢复库），重启应用。
-- 设置页提供"立即备份""打开备份目录""从备份恢复"。
+- 数据目录默认是**软件安装目录**（可执行文件所在目录），可在“设置 → 数据位置”中自定义；配置保存在安装目录的 `fixstock.config`（`data_dir=<路径>`），重启后生效。
+- 数据库文件为 `<数据目录>/fixstock.db`，备份位于 `<数据目录>/backups/`，CSV 导出位于 `<数据目录>/exports/`。
+- 启动时 `auto_backup_if_due` 检查 `backups/` 中最近备份时间，超过 24 小时则自动执行 `VACUUM INTO 'backups/fixstock_YYYYMMDD_HHMMSS.db'`（SQLite 原生在线备份，WAL 安全）；备份保留最近 7 份，超出删除最旧。
+- 设置页可“立即备份数据库”；也可填写新数据目录后点击“迁移数据库并保存位置”：先用 `VACUUM INTO` 生成新目录下的 `fixstock.db`（目标已存在数据库文件时拒绝覆盖），再写入配置并提示重启生效。
+- 当前版本未提供应用内“从备份恢复”界面：恢复时可关闭软件后，将备份文件重命名为 `fixstock.db` 覆盖数据目录中的主库，并删除同目录遗留的 `-wal` / `-shm` 文件后重新启动。
 
 ### 9.7 全局搜索（Ctrl+K）
 
 - 聚合搜索：工单号、客户手机号、设备 IMEI、配件名称/SKU/条码。
 - 输入防抖 200ms，每条 SQL `LIMIT 5`，结果按类型分组展示，回车跳转对应详情。
 
-### 9.8 性能要点
+### 9.8 在线升级（GitHub Releases）
+
+- 发布仓库固定为 `QianChengYuan/FixStock`（`src/update.rs` 中 `GITHUB_OWNER` / `GITHUB_REPO`），Release 附件为 `FixStock.exe` 与 `FixStock.exe.sha256`。
+- 检查更新：设置页“软件更新”点击“检查更新”后，在后台线程请求 `https://api.github.com/repos/QianChengYuan/FixStock/releases/latest`，读取 `tag_name` 与当前 `CARGO_PKG_VERSION` 比较；有新版时展示版本号与 Release 说明。
+- 下载校验：后台下载 `FixStock.exe` 与 `.sha256`，校验文件为 PE（`MZ` 头）且 SHA-256 与校验文件一致，暂存为当前 exe 同目录的 `<exe>.new`；校验失败或缺少 `.sha256` 会中止更新。
+- 替换重启：将当前 exe 重命名为 `<exe>.old`，把 `.new` 重命名为原 exe，启动新 exe（带 `--cleanup-old=<old>` 参数）后退出当前进程；新进程启动时清理旧文件。因程序安装在只读目录导致重命名失败时，界面提示检查写入权限。
+- 数据与配置（`fixstock.db`、`fixstock.config`、`backups/`、`exports/`）不参与替换，重启后继续沿用。
+- 诊断命令：`FixStock.exe --version` 输出版本；`FixStock.exe --check-update` 检查并打印最新版本；`FixStock.exe --download-update <目录>` 下载、校验并暂存到指定目录。
+- 应用界面与后台线程通过 gpui 后台执行器通信，下载/检查过程不会阻塞界面刷新；成功后自动退出当前进程，由新版本接管。
+
+### 9.9 性能要点
 
 - 列表查询使用 `LIMIT/OFFSET` 分页 + 覆盖索引；工单列表默认仅查近 90 天，历史走筛选。
 - `DataTable` 使用虚拟滚动，只渲染可见行。
@@ -1440,10 +1381,14 @@ while let Ok(res) = self.res_rx.try_recv() {
 
 ### 10.1 认证
 
-- 密码使用 `argon2` 哈希，加盐存储。
-- 首次启动若 `users` 为空，由应用创建默认管理员 `admin`（运行时生成 Argon2 密码哈希写库，迁移脚本不含固定哈希），强制首次登录修改密码。
-- 可选"记住登录"：本地仅存刷新令牌（随机 256bit，存于配置文件，权限 600），不存密码。
-- 空闲 30 分钟自动锁定（可配置）。
+- 密码使用 `argon2` 哈希加盐存储，登录时校验哈希。
+- 首次启动若 `users` 为空，由应用创建默认管理员 `admin`（初始密码 `admin123`），可在设置页修改密码。
+- “记住我”：
+  - 勾选并成功登录后，将上次账号与密码保存在安装目录的 `fixstock.config`；密码通过 Windows DPAPI（`CryptProtectData`）加密后以十六进制密文存储（`password=<hex>`），不保存明文；取消勾选并登录会清除已保存的账号与密码。
+  - 启动或退出登录后，登录页自动回填上次账号与密码（密码掩码显示），并显示“上次登录：xxx（快速登录）”按钮；点击按钮可一键登录，或直接按回车登录。
+  - 账号/密码输入框支持回车提交：密码框按回车直接登录；账号框按回车且密码为空时聚焦密码框，否则提交登录。
+  - 非 Windows 平台不保存密码（仅保存账号）。
+- 空闲自动锁定（30 分钟）为后续规划功能，当前版本未实现。
 
 ### 10.2 权限矩阵
 
@@ -1479,8 +1424,11 @@ SQL 构造时统一通过 scope 参数拼接 `WHERE` 条件；UI 隐藏按钮只
 
 ### 10.4 数据安全
 
-- 数据库文件位于应用数据目录，Windows 默认 `%APPDATA%\FixStock\`，macOS `~/Library/Application Support/FixStock/`，Linux `~/.local/share/fixstock/`。
-- 备份文件不加密（门店本地），文档提示物理安全；可选后续加 SQLCipher 支持。
+- 数据目录默认位于**软件安装目录**（`fixstock.db`、`backups/`、`exports/`），可在设置页自定义；目录配置文件 `fixstock.config` 同样位于安装目录，保存 `data_dir`、`last_user` 与 DPAPI 加密后的 `password`。
+- 迁移数据目录使用 `VACUUM INTO` 生成一致的数据库快照，不直接复制 WAL 中未检查点的数据；目标位置已有 `fixstock.db` 时拒绝覆盖，避免误覆盖数据。
+- 备份文件与数据库文件不加密（门店本地存储），需提示用户注意物理访问安全；可选后续引入 SQLCipher。
+- 在线升级全程使用 HTTPS，仅接受同时匹配 `.sha256` 校验值且具备有效 PE 头的更新包；替换前将旧程序备份为 `.old`，失败时回滚。
+- `fixstock.config` 中的密码密文只能由当前 Windows 用户解密（DPAPI 默认用户作用域）；更换系统用户或机器后需重新输入密码。
 
 ---
 
@@ -1491,7 +1439,7 @@ SQL 构造时统一通过 scope 参数拼接 `WHERE` 条件；UI 隐藏按钮只
 | 单元测试     | 金额分/万分之一元换算、单号生成、成本取整与尾差、状态迁移校验 | `cargo test`                                                 | 进 10@100 + 10@200 → 均价 150；清空库存按剩余金额出库         |
 | 服务集成测试 | 工单全流程（定金/分次收款/退款/退料）、采购入库与退货、零售退货/作废、盘点调整 | `rusqlite` 临时文件库，或共享内存 URI `file:memdb?mode=memory&cache=shared` 且连接池 `max_size(1)` | 领料后库存与工单成本一致；`SUM(stock_moves.amount) = inventory.total_amount` |
 | 并发测试     | 多线程提交任务同时扣减同一 SKU                               | `std::thread` + 临时文件 SQLite                              | 单后台写线程串行执行，不出现负库存；保留 `BEGIN IMMEDIATE` 供多写者场景 |
-| UI 快照      | 关键页面布局（可选）                                         | `egui_kittest`                                               | —                                                            |
+| UI 验收      | 关键页面布局与交互（登录回车、快速登录、主题切换）           | 手工验收 / GPUI 测试扩展                                     | —                                                            |
 | 性能基准     | 10 万工单/流水下的首屏、查询与启动耗时                       | 自写 harness + `cargo test --release` 或 `criterion`        | 首屏 <100ms、查询 <200ms、启动 <1s（对应 2.4 非功能需求）    |
 | 手工验收     | 各角色全流程、中文输入、高 DPI、打印                         | 检查清单                                                     | 见下                                                         |
 
@@ -1509,6 +1457,8 @@ SQL 构造时统一通过 scope 参数拼接 `WHERE` 条件；UI 隐藏按钮只
 10. 异常断电后重启，数据库可打开且无损坏。
 11. 报价明细（`repair_quote_items`）与领料记录（`repair_part_usages`）互不覆盖；自带件不扣库存且成本为 0；质保免单可区分。
 12. 定金/分次收款/退款写 `payments` 流水，累计实收不足 `final_fee` 不进入已完成；赊账可还款，付清转 `paid`；采购退货按原进价出库、零售退货按原销售成本回库、作废通过 `REVERSE` 恢复库存。
+13. 登录页回车提交正常；勾选“记住我”后重启自动回填账号密码，快速登录可一键进入；设置中修改数据目录并迁移后重启数据完整。
+14. 旧版本可检测 GitHub Releases 新版本，下载并校验 SHA-256 后完成替换重启，数据库与配置保持不变。
 
 **边界用例**：金额 0 元工单、免费维修、自带配件、负数折扣（加价）、跨月质保、IMEI 重复、同一客户多设备、库存为 0 时出库、并发两单同时领最后一个配件、最后一件库存出库尾差、清空库存后重新入库、赊账部分还款、部分退货、同一流水重复冲销被拒（`reversal_of` 唯一约束）。
 
@@ -1525,7 +1475,10 @@ SQL 构造时统一通过 scope 参数拼接 `WHERE` 条件；UI 隐藏按钮只
 - 使用 `cargo-dist` 统一生成多平台发布流水线（GitHub Actions）。
 - 版本号遵循 SemVer，`main.rs` 中 `env!("CARGO_PKG_VERSION")` 显示在状态栏与"关于"。
 - 发布前检查：`cargo clippy -- -D warnings`、`cargo fmt --check`、`cargo test`。
-- 安装包内置字体与默认打印模板，无需外部依赖。
+- Windows 构建由 `build.rs` 通过 `embed-resource` 将 `assets/icon.ico` 以资源编号 1 嵌入可执行文件（窗口标题 `FixStock`），同时设置 8MB 线程栈（`/STACK:8388608`）。
+- 数据文件默认位于安装目录（`fixstock.db`、`fixstock.config`、`backups/`、`exports/`），发布说明中需提示安装到可写目录或自定义数据目录。
+- 安装包内置图标资源，无需外部运行时依赖。
+- 在线升级依赖 GitHub Releases：推送 `v*` tag 触发 `.github/workflows/release.yml`，构建 `FixStock.exe` 并生成 `FixStock.exe.sha256` 后创建 Release；设置页“软件更新”即从该 Release 检查与下载更新。
 
 ---
 
@@ -1544,7 +1497,7 @@ SQL 构造时统一通过 scope 参数拼接 `WHERE` 条件；UI 隐藏按钮只
 | M8 测试与打磨   | 1.5 周 | 集成测试、性能优化、UI 细节、多平台打包                      |
 | M9 试点上线     | 1 周   | 门店试运行、问题修复、使用手册                               |
 
-**总计约 15–16 周**（单人全职，含 3–4 周缓冲，用于 egui 细节、IME/打印回归与多平台打包）。关键路径：M1 → M3 → M4，建议优先打通"配件入库 → 工单领料 → 收款"最小闭环后再扩展。若工期压缩到 12 周，建议将 macOS/Linux 打包、原生 xlsx 导出、UI 快照测试移至 v1.1。
+**总计约 15–16 周**（单人全职，含 3–4 周缓冲，用于 GPUI 细节、IME/打印回归与多平台打包）。关键路径：M1 → M3 → M4，建议优先打通"配件入库 → 工单领料 → 收款"最小闭环后再扩展。若工期压缩到 12 周，建议将 macOS/Linux 打包、原生 xlsx 导出、UI 快照测试移至 v1.1。
 
 ---
 
@@ -1554,10 +1507,10 @@ SQL 构造时统一通过 scope 参数拼接 `WHERE` 条件；UI 隐藏按钮只
 
 | 风险                      | 影响         | 对策                                                         |
 | ------------------------- | ------------ | ------------------------------------------------------------ |
-| egui 表格编辑体验不足     | 录入效率低   | 采用"抽屉表单"而非内联编辑；支持键盘 Tab 流与快捷键          |
-| 中文 IME 与 egui 交互问题 | 输入异常     | 固定 egui 版本并做 IME 回归测试；必要时升级到修复版本        |
-| 即时模式每帧重算导致卡顿  | 大数据量卡   | 列表虚拟滚动、查询结果缓存、避免在 `update` 中做重计算       |
-| 并发扣库存导致负库存      | 数据错误     | 单后台写线程串行执行所有 DB 任务；事务内校验库存并在不足时整体回滚；写事务统一使用 `TransactionBehavior::Immediate`，为后续多终端留出扩展空间 |
+| GPUI 自绘表格编辑能力有限 | 录入效率低   | 采用“详情/表单弹窗”编辑，配合搜索选择与回车快捷提交          |
+| 中文 IME 与输入控件交互问题 | 输入异常   | 固定 `gpui-kit` 版本并做 IME 回归测试；必要时升级到修复版本  |
+| UI 线程同步访问数据库导致卡顿 | 大数据量卡 | 查询分页、缓存基础数据；耗时统计与报表后续改为后台任务       |
+| 并发扣库存导致负库存      | 数据错误     | 写事务使用 `TransactionBehavior::Immediate` 并在事务内校验库存，不足时整体回滚；当前单 UI 线程串行执行，为后续多终端留出扩展空间 |
 | 用户误删数据              | 数据丢失     | 软删除 + 审计日志 + 自动备份 + 危险操作二次确认              |
 | 打印兼容性                | 小票格式错乱 | 提供 58/80mm 两套模板，允许用户调整；v1.0 验收到打印预览/系统打印流程，静默直打留待 v1.1 |
 | 多门店需求                | 架构变更     | v1.0 单店且不落 `store_id` 字段；v1.2 通过迁移统一为业务表添加 `store_id`（默认 1）并重做唯一约束，见 14.2 |
@@ -1635,7 +1588,7 @@ impl RepairStatus {
 
 | 编号 | 页面          | 关键元素                                       |
 | ---- | ------------- | ---------------------------------------------- |
-| P01  | 登录          | 账号、密码、记住登录、错误提示                 |
+| P01  | 登录          | 账号、密码、记住我（DPAPI 加密保存账号与密码）、快速登录、回车提交、错误提示 |
 | P02  | 工作台        | 4 个统计卡、营收图、状态分布柱状图、待办列表、低库存 |
 | P03  | 工单列表      | 筛选栏、表格、分页、新建按钮、批量导出         |
 | P04  | 工单详情抽屉  | 时间线、客户设备、费用明细（报价/领料分栏）、操作按钮（领料/退料/报价/定金/收款/退款/打印） |
@@ -1649,7 +1602,7 @@ impl RepairStatus {
 | P12  | 收银          | 商品网格、购物车、混合支付/赊账、还款入口、退货/作废入口、完成 |
 | P13  | 客户列表/详情 | 搜索、设备列表、历史工单                       |
 | P14  | 报表          | 营收、毛利、技师绩效、库存、导出               |
-| P15  | 设置          | 门店、用户、主题、备份、关于                   |
+| P15  | 设置          | 账号安全、门店与业务参数、数据目录查看与迁移、立即备份、用户与权限、主题切换 |
 | P16  | 全局搜索面板  | 分组结果、键盘导航                             |
 
 ---

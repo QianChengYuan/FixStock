@@ -1,6 +1,48 @@
 use gpui_kit::*;
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    fixstock::update::cleanup_old_executables();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("FixStock {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if args.iter().any(|a| a == "--check-update") {
+        match fixstock::update::check_latest() {
+            Ok(fixstock::update::CheckResult::Available(info)) => {
+                println!(
+                    "发现新版本 v{}（{}，{}）",
+                    info.version, info.tag, info.html_url
+                );
+                if !info.notes.trim().is_empty() {
+                    println!("{}", info.notes.trim());
+                }
+            }
+            Ok(fixstock::update::CheckResult::UpToDate { current, latest }) => {
+                println!("当前已是最新版本 v{current}（最新 v{latest}）");
+            }
+            Err(e) => {
+                eprintln!("检查更新失败: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--download-update") {
+        let dir = args
+            .get(pos + 1)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        match fixstock::update::run_download_for_test(&dir) {
+            Ok((ver, path)) => println!("已下载并校验 v{ver}: {}", path.display()),
+            Err(e) => {
+                eprintln!("下载更新失败: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init()

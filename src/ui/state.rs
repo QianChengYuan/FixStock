@@ -225,12 +225,29 @@ pub(crate) struct DictUi {
 }
 
 /// 设置与账号管理相关状态
+/// 在线升级状态
+pub(crate) enum UpdateState {
+    Idle,
+    Checking,
+    Available(crate::update::UpdateInfo),
+    UpToDate { latest: String },
+    Downloading,
+    Error(String),
+}
+
+impl Default for UpdateState {
+    fn default() -> Self {
+        Self::Idle
+    }
+}
+
 pub(crate) struct SettingsUi {
     pub(crate) settings_synced: bool,
     pub(crate) show_user: bool,
     pub(crate) user_edit_id: Option<String>,
     pub(crate) user_role: AppRole,
     pub(crate) user_active: bool,
+    pub(crate) update_state: UpdateState,
 }
 
 impl Default for SettingsUi {
@@ -241,6 +258,7 @@ impl Default for SettingsUi {
             user_edit_id: None,
             user_role: AppRole::Admin,
             user_active: true,
+            update_state: UpdateState::Idle,
         }
     }
 }

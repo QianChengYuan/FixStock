@@ -1,6 +1,7 @@
 use crate::db::db_path;
 use crate::domain::Role as AppRole;
 use crate::task::Task;
+use gpui_kit::base::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::{h_flex, v_flex, Sizable};
@@ -10,6 +11,181 @@ use crate::ui::App;
 
 impl App {
     // -- settings -----------------------------------------------------------
+
+    pub(crate) fn start_update_check(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        self.settings_ui.update_state = UpdateState::Checking;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::update::check_latest() })
+                .await;
+            if let Some(this) = this.upgrade() {
+                let _ = this.update(cx, |this, cx| {
+                    this.settings_ui.update_state = match result {
+                        Ok(crate::update::CheckResult::Available(info)) => {
+                            UpdateState::Available(info)
+                        }
+                        Ok(crate::update::CheckResult::UpToDate { latest, .. }) => {
+                            UpdateState::UpToDate { latest }
+                        }
+                        Err(e) => UpdateState::Error(e),
+                    };
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn start_update_download(
+        &mut self,
+        info: crate::update::UpdateInfo,
+        cx: &mut gpui_kit::Context<Self>,
+    ) {
+        self.settings_ui.update_state = UpdateState::Downloading;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let staged = crate::update::stage_update_for_current(&info)?;
+                    crate::update::apply_update_and_restart(&staged)?;
+                    Ok::<(), String>(())
+                })
+                .await;
+            if let Some(this) = this.upgrade() {
+                let _ = this.update(cx, |this, cx| match result {
+                    Ok(()) => {
+                        cx.quit();
+                    }
+                    Err(e) => {
+                        this.settings_ui.update_state = UpdateState::Error(e);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn update_section(
+        &mut self,
+        p: Palette,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
+        let version = crate::update::current_version();
+        let mut section = v_flex()
+            .w_full()
+            .gap(px(8.))
+            .child(
+                Label::new("软件更新")
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text),
+            )
+            .child(
+                Label::new(format!("当前版本 v{version}"))
+                    .text_size(px(12.))
+                    .text_color(p.muted),
+            )
+            .child(
+                Label::new("通过 GitHub Releases 在线检查并自动更新")
+                    .text_size(px(11.))
+                    .text_color(p.muted),
+            );
+        match &self.settings_ui.update_state {
+            UpdateState::Idle => {
+                section = section.child(
+                    Button::new("check-update")
+                        .ghost()
+                        .label("检查更新")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.start_update_check(cx);
+                        })),
+                );
+            }
+            UpdateState::Checking => {
+                section = section.child(
+                    Button::new("check-update")
+                        .ghost()
+                        .disabled(true)
+                        .label("正在检查更新..."),
+                );
+            }
+            UpdateState::UpToDate { latest } => {
+                let latest = latest.clone();
+                section = section
+                    .child(
+                        Label::new(format!("已是最新版本（最新 v{latest}）"))
+                            .text_size(px(12.))
+                            .text_color(p.success),
+                    )
+                    .child(
+                        Button::new("check-update")
+                            .ghost()
+                            .label("重新检查")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_update_check(cx);
+                            })),
+                    );
+            }
+            UpdateState::Available(info) => {
+                let notes: String = info.notes.trim().chars().take(200).collect();
+                let info_for_click = info.clone();
+                let mut col = v_flex().w_full().gap(px(6.)).child(
+                    Label::new(format!("发现新版本 v{}", info.version))
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.primary),
+                );
+                if !notes.is_empty() {
+                    col = col.child(
+                        Label::new(notes)
+                            .text_size(px(11.))
+                            .text_color(p.muted)
+                            .w_full(),
+                    );
+                }
+                col = col.child(
+                    Button::new("download-update")
+                        .primary()
+                        .label("下载并安装更新")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.start_update_download(info_for_click.clone(), cx);
+                        })),
+                );
+                section = section.child(col);
+            }
+            UpdateState::Downloading => {
+                section = section.child(
+                    Button::new("download-update")
+                        .primary()
+                        .disabled(true)
+                        .label("正在下载并校验更新..."),
+                );
+            }
+            UpdateState::Error(e) => {
+                let msg = e.clone();
+                section = section
+                    .child(
+                        Label::new(format!("更新失败：{msg}"))
+                            .text_size(px(12.))
+                            .text_color(p.danger)
+                            .w_full(),
+                    )
+                    .child(
+                        Button::new("check-update")
+                            .ghost()
+                            .label("重试检查更新")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_update_check(cx);
+                            })),
+                    );
+            }
+        }
+        section.into_any_element()
+    }
 
     pub(crate) fn settings_view(&mut self, window: &mut Window, cx: &mut gpui_kit::Context<Self>) -> impl IntoElement {
         let p = Palette::new(self.dark);
@@ -70,6 +246,7 @@ impl App {
                     })),
             );
 
+        let update_section = self.update_section(p, cx);
         let data = v_flex()
             .w_full()
             .min_w(px(0.))
@@ -138,7 +315,9 @@ impl App {
                         this.with_auth(|a| Task::Backup { auth: a.clone() });
                         cx.notify();
                     })),
-            );
+            )
+            .child(div().w_full().h(px(1.)).bg(p.border))
+            .child(update_section);
 
         let mut users_panel = div().into_any_element();
         if can_users {
