@@ -10,6 +10,10 @@ pub enum Task {
         password: String,
     },
     LoadModels,
+    EnsureModel {
+        name: String,
+    },
+    ListSuppliers,
     ListParts {
         keyword: String,
     },
@@ -50,10 +54,20 @@ pub enum Task {
         id: String,
         items: Vec<ReturnItem>,
     },
+    ReplaceConsume {
+        auth: AuthContext,
+        id: String,
+        usage_id: String,
+        item: ConsumeItem,
+    },
     Finish {
         auth: AuthContext,
         id: String,
         final_fee: Cents,
+    },
+    PickupRepair {
+        auth: AuthContext,
+        id: String,
     },
     AddDeposit {
         auth: AuthContext,
@@ -108,6 +122,7 @@ pub enum Task {
         items: Vec<SaleItem>,
         method: PaymentMethod,
         paid: Cents,
+        discount: Cents,
         customer_id: Option<String>,
     },
     RepayCredit {
@@ -132,8 +147,25 @@ pub enum Task {
     },
     CreateCustomer {
         auth: AuthContext,
-        name: String,
-        phone: String,
+        draft: CustomerDraft,
+    },
+    UpdateCustomer {
+        auth: AuthContext,
+        id: String,
+        draft: CustomerDraft,
+    },
+    DeleteCustomer {
+        auth: AuthContext,
+        id: String,
+    },
+    SaveSupplier {
+        auth: AuthContext,
+        draft: SupplierDraft,
+        supplier_id: Option<String>,
+    },
+    DeleteSupplier {
+        auth: AuthContext,
+        id: String,
     },
     Dashboard {
         auth: AuthContext,
@@ -144,12 +176,158 @@ pub enum Task {
     Backup {
         auth: AuthContext,
     },
+    MigrateDataDir {
+        auth: AuthContext,
+        dir: String,
+    },
+    ChangePassword {
+        auth: AuthContext,
+        old_password: String,
+        new_password: String,
+    },
+    ListUsers {
+        auth: AuthContext,
+    },
+    SaveUser {
+        auth: AuthContext,
+        user_id: Option<String>,
+        draft: UserDraft,
+    },
+    LoadSettings,
+    SaveSettings {
+        auth: AuthContext,
+        settings: StoreSettings,
+    },
+    ListMoves {
+        auth: AuthContext,
+        part_id: Option<String>,
+        keyword: String,
+    },
+    AdjustStock {
+        auth: AuthContext,
+        part_id: String,
+        delta: i64,
+        reason: String,
+    },
+    ScrapStock {
+        auth: AuthContext,
+        part_id: String,
+        qty: i64,
+        reason: String,
+    },
+    ReverseMove {
+        auth: AuthContext,
+        move_id: String,
+        reason: String,
+    },
+    CreateStocktake {
+        auth: AuthContext,
+    },
+    ConfirmStocktake {
+        auth: AuthContext,
+        stocktake_id: String,
+        actuals: Vec<(String, i64)>,
+    },
+    CancelStocktake {
+        auth: AuthContext,
+        stocktake_id: String,
+    },
+    ListStocktakes {
+        auth: AuthContext,
+    },
+    StocktakeDetail {
+        auth: AuthContext,
+        stocktake_id: String,
+    },
+    UpdateFault {
+        auth: AuthContext,
+        id: String,
+        fault_desc: String,
+    },
+    MarkUnrepairable {
+        auth: AuthContext,
+        id: String,
+        reason: String,
+    },
+    MarkOutsourced {
+        auth: AuthContext,
+        id: String,
+        note: String,
+    },
+    ResumeRepair {
+        auth: AuthContext,
+        id: String,
+    },
+    ReopenRepair {
+        auth: AuthContext,
+        id: String,
+    },
+    PurchaseDetail {
+        auth: AuthContext,
+        id: String,
+    },
+    CancelPurchase {
+        auth: AuthContext,
+        id: String,
+    },
+    SaleDetail {
+        auth: AuthContext,
+        id: String,
+    },
+    ExportReport {
+        auth: AuthContext,
+    },
+    ListDictionaries,
+    AddDictionaryItem {
+        auth: AuthContext,
+        section: usize,
+        name: String,
+        value: String,
+    },
+    UpdateDictionaryItem {
+        auth: AuthContext,
+        section: usize,
+        id: String,
+        name: String,
+        value: String,
+    },
+    DeleteDictionaryItem {
+        auth: AuthContext,
+        section: usize,
+        id: String,
+    },
+    ListIncomeExpenses {
+        auth: AuthContext,
+    },
+    CreateIncomeExpense {
+        auth: AuthContext,
+        kind: String,
+        item_id: String,
+        amount: Cents,
+        method_id: String,
+        store_id: String,
+        remarks: String,
+    },
+    ListRecycleOrders {
+        auth: AuthContext,
+    },
+    CreateRecycleOrder {
+        auth: AuthContext,
+        customer_name: String,
+        phone: String,
+        serial_number: String,
+        part_id: String,
+        qty: i64,
+        price: Cents,
+        remarks: String,
+    },
 }
 
 #[derive(Debug)]
 pub enum ResultData {
     LoggedIn(AuthContext),
     Models(Vec<Model>),
+    Suppliers(Vec<SupplierRow>),
     Parts(Vec<PartRow>),
     Repairs(Vec<RepairRow>),
     RepairDetail(RepairDetail),
@@ -158,6 +336,16 @@ pub enum ResultData {
     Customers(Vec<CustomerRow>),
     Dashboard(DashboardData),
     Reports(ReportData),
+    Users(Vec<UserRow>),
+    Settings(StoreSettings),
+    Moves(Vec<StockMoveRow>),
+    Stocktakes(Vec<StocktakeRow>),
+    StocktakeItems(String, Vec<StocktakeItemRow>),
+    PurchaseDetail(PurchaseDetail),
+    SaleDetail(SaleDetail),
+    Dictionaries(Dictionaries),
+    Expenses(Vec<IncomeExpenseRow>),
+    Recycles(Vec<RecycleRow>),
     Text(String),
     Unit,
 }
@@ -192,6 +380,11 @@ fn handle(pool: &SqlitePool, task: Task) -> Result<ResultData> {
             ResultData::LoggedIn(service::login(pool, &username, &password)?)
         }
         Task::LoadModels => ResultData::Models(service::list_models(pool)?),
+        Task::EnsureModel { name } => {
+            service::ensure_model(pool, &name)?;
+            ResultData::Models(service::list_models(pool)?)
+        }
+        Task::ListSuppliers => ResultData::Suppliers(service::list_suppliers(pool)?),
         Task::ListParts { keyword } => ResultData::Parts(service::list_parts(pool, &keyword)?),
         Task::SavePart {
             auth,
@@ -230,12 +423,25 @@ fn handle(pool: &SqlitePool, task: Task) -> Result<ResultData> {
             service::return_parts(pool, &auth, &id, &items)?;
             ResultData::Unit
         }
+        Task::ReplaceConsume {
+            auth,
+            id,
+            usage_id,
+            item,
+        } => {
+            service::replace_consumed_part(pool, &auth, &id, &usage_id, &item)?;
+            ResultData::Unit
+        }
         Task::Finish {
             auth,
             id,
             final_fee,
         } => {
             service::finish_repair(pool, &auth, &id, final_fee)?;
+            ResultData::Unit
+        }
+        Task::PickupRepair { auth, id } => {
+            service::pickup_repair(pool, &auth, &id)?;
             ResultData::Unit
         }
         Task::AddDeposit {
@@ -295,9 +501,18 @@ fn handle(pool: &SqlitePool, task: Task) -> Result<ResultData> {
             items,
             method,
             paid,
+            discount,
             customer_id,
         } => {
-            service::create_sale(pool, &auth, &items, method, paid, customer_id.as_deref())?;
+            service::create_sale(
+                pool,
+                &auth,
+                &items,
+                method,
+                paid,
+                discount,
+                customer_id.as_deref(),
+            )?;
             ResultData::Unit
         }
         Task::RepayCredit {
@@ -326,8 +541,28 @@ fn handle(pool: &SqlitePool, task: Task) -> Result<ResultData> {
             let _ = auth;
             ResultData::Customers(service::list_customers(pool, &keyword)?)
         }
-        Task::CreateCustomer { auth, name, phone } => {
-            service::create_customer(pool, &auth, &name, &phone)?;
+        Task::CreateCustomer { auth, draft } => {
+            service::save_customer(pool, &auth, &draft)?;
+            ResultData::Unit
+        }
+        Task::UpdateCustomer { auth, id, draft } => {
+            service::update_customer(pool, &auth, &id, &draft)?;
+            ResultData::Unit
+        }
+        Task::DeleteCustomer { auth, id } => {
+            service::delete_customer(pool, &auth, &id)?;
+            ResultData::Unit
+        }
+        Task::SaveSupplier {
+            auth,
+            draft,
+            supplier_id,
+        } => {
+            service::save_supplier(pool, &auth, &draft, supplier_id.as_deref())?;
+            ResultData::Unit
+        }
+        Task::DeleteSupplier { auth, id } => {
+            service::delete_supplier(pool, &auth, &id)?;
             ResultData::Unit
         }
         Task::Dashboard { auth } => ResultData::Dashboard(service::dashboard(pool, &auth)?),
@@ -335,6 +570,195 @@ fn handle(pool: &SqlitePool, task: Task) -> Result<ResultData> {
         Task::Backup { auth } => {
             auth.require(Permission::Backup)?;
             ResultData::Text(service::backup_now(pool)?)
+        }
+        Task::MigrateDataDir { auth, dir } => {
+            ResultData::Text(service::migrate_data_dir(pool, &auth, &dir)?)
+        }
+        Task::ChangePassword {
+            auth,
+            old_password,
+            new_password,
+        } => {
+            service::change_password(pool, &auth, &old_password, &new_password)?;
+            ResultData::Text("密码已修改".into())
+        }
+        Task::ListUsers { auth } => ResultData::Users(service::list_users(pool, &auth)?),
+        Task::SaveUser {
+            auth,
+            user_id,
+            draft,
+        } => {
+            service::save_user(pool, &auth, user_id.as_deref(), &draft)?;
+            ResultData::Unit
+        }
+        Task::LoadSettings => ResultData::Settings(service::load_settings(pool)?),
+        Task::SaveSettings { auth, settings } => {
+            service::save_settings(pool, &auth, &settings)?;
+            ResultData::Unit
+        }
+        Task::ListMoves {
+            auth,
+            part_id,
+            keyword,
+        } => ResultData::Moves(service::list_stock_moves(
+            pool,
+            &auth,
+            part_id.as_deref(),
+            &keyword,
+        )?),
+        Task::AdjustStock {
+            auth,
+            part_id,
+            delta,
+            reason,
+        } => {
+            service::adjust_stock(pool, &auth, &part_id, delta, &reason)?;
+            ResultData::Unit
+        }
+        Task::ScrapStock {
+            auth,
+            part_id,
+            qty,
+            reason,
+        } => {
+            service::scrap_stock(pool, &auth, &part_id, qty, &reason)?;
+            ResultData::Unit
+        }
+        Task::ReverseMove {
+            auth,
+            move_id,
+            reason,
+        } => {
+            service::reverse_stock_move(pool, &auth, &move_id, &reason)?;
+            ResultData::Unit
+        }
+        Task::CreateStocktake { auth } => {
+            let id = service::create_stocktake(pool, &auth)?;
+            let items = service::stocktake_detail(pool, &auth, &id)?;
+            ResultData::StocktakeItems(id, items)
+        }
+        Task::ConfirmStocktake {
+            auth,
+            stocktake_id,
+            actuals,
+        } => {
+            service::confirm_stocktake(pool, &auth, &stocktake_id, &actuals)?;
+            ResultData::Unit
+        }
+        Task::CancelStocktake { auth, stocktake_id } => {
+            service::cancel_stocktake(pool, &auth, &stocktake_id)?;
+            ResultData::Unit
+        }
+        Task::ListStocktakes { auth } => {
+            ResultData::Stocktakes(service::list_stocktakes(pool, &auth)?)
+        }
+        Task::StocktakeDetail { auth, stocktake_id } => {
+            let items = service::stocktake_detail(pool, &auth, &stocktake_id)?;
+            ResultData::StocktakeItems(stocktake_id, items)
+        }
+        Task::UpdateFault {
+            auth,
+            id,
+            fault_desc,
+        } => {
+            service::update_fault(pool, &auth, &id, &fault_desc)?;
+            ResultData::Unit
+        }
+        Task::MarkUnrepairable { auth, id, reason } => {
+            service::mark_unrepairable(pool, &auth, &id, &reason)?;
+            ResultData::Unit
+        }
+        Task::MarkOutsourced { auth, id, note } => {
+            service::mark_outsourced(pool, &auth, &id, &note)?;
+            ResultData::Unit
+        }
+        Task::ResumeRepair { auth, id } => {
+            service::resume_repair(pool, &auth, &id)?;
+            ResultData::Unit
+        }
+        Task::ReopenRepair { auth, id } => {
+            service::reopen_repair(pool, &auth, &id)?;
+            ResultData::Unit
+        }
+        Task::PurchaseDetail { auth, id } => {
+            ResultData::PurchaseDetail(service::purchase_detail(pool, &auth, &id)?)
+        }
+        Task::CancelPurchase { auth, id } => {
+            service::cancel_purchase(pool, &auth, &id)?;
+            ResultData::Unit
+        }
+        Task::SaleDetail { auth, id } => {
+            ResultData::SaleDetail(service::sale_detail(pool, &auth, &id)?)
+        }
+        Task::ExportReport { auth } => {
+            ResultData::Text(service::export_report_csv(pool, &auth)?)
+        }
+        Task::ListDictionaries => ResultData::Dictionaries(service::list_dictionaries(pool)?),
+        Task::AddDictionaryItem {
+            auth,
+            section,
+            name,
+            value,
+        } => {
+            service::add_dictionary_item(pool, &auth, section, &name, &value)?;
+            ResultData::Unit
+        }
+        Task::UpdateDictionaryItem {
+            auth,
+            section,
+            id,
+            name,
+            value,
+        } => {
+            service::update_dictionary_item(pool, &auth, section, &id, &name, &value)?;
+            ResultData::Unit
+        }
+        Task::DeleteDictionaryItem { auth, section, id } => {
+            service::delete_dictionary_item(pool, &auth, section, &id)?;
+            ResultData::Unit
+        }
+        Task::ListIncomeExpenses { auth } => {
+            ResultData::Expenses(service::list_income_expenses(pool, &auth)?)
+        }
+        Task::CreateIncomeExpense {
+            auth,
+            kind,
+            item_id,
+            amount,
+            method_id,
+            store_id,
+            remarks,
+        } => {
+            service::create_income_expense(
+                pool, &auth, &kind, &item_id, amount, &method_id, &store_id, &remarks,
+            )?;
+            ResultData::Unit
+        }
+        Task::ListRecycleOrders { auth } => {
+            ResultData::Recycles(service::list_recycle_orders(pool, &auth)?)
+        }
+        Task::CreateRecycleOrder {
+            auth,
+            customer_name,
+            phone,
+            serial_number,
+            part_id,
+            qty,
+            price,
+            remarks,
+        } => {
+            service::create_recycle_order(
+                pool,
+                &auth,
+                &customer_name,
+                &phone,
+                &serial_number,
+                &part_id,
+                qty,
+                price,
+                &remarks,
+            )?;
+            ResultData::Unit
         }
     };
     Ok(data)

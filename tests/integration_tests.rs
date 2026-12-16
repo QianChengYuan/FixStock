@@ -39,12 +39,18 @@ fn repair_and_inventory_flow() {
     let part_id = {
         let draft = PartDraft {
             sku: "SCR-001".into(),
+            barcode: String::new(),
             name: "iPhone 13 屏幕".into(),
             category: "屏幕".into(),
             brand: "Apple".into(),
             sale_price: 32000,
             min_qty: 1,
             compat_models: vec![model.id.clone()],
+            cost_price: 0,
+            specification: String::new(),
+            initial_stock: 0,
+            expiry_date: 90,
+            remarks: String::new(),
         };
         service::save_part(&pool, &auth, &draft, None).unwrap();
         service::list_parts(&pool, "SCR-001").unwrap().remove(0).id
@@ -91,12 +97,14 @@ fn repair_and_inventory_flow() {
         &order,
         &[
             QuoteItem {
+                part_id: Some(part_id.clone()),
                 name: "屏幕总成".into(),
                 qty: 1,
                 unit_price: 32000,
                 is_labor: false,
             },
             QuoteItem {
+                part_id: None,
                 name: "工时费".into(),
                 qty: 1,
                 unit_price: 6000,
@@ -120,6 +128,7 @@ fn repair_and_inventory_flow() {
     .unwrap();
     service::finish_repair(&pool, &auth, &order, 38000).unwrap();
     service::pay_repair(&pool, &auth, &order, 38000, PaymentMethod::Wechat).unwrap();
+    service::pickup_repair(&pool, &auth, &order).unwrap();
 
     let detail = service::repair_detail(&pool, &auth, &order).unwrap();
     assert_eq!(detail.status, RepairStatus::Done);
@@ -146,17 +155,199 @@ fn repair_and_inventory_flow() {
 }
 
 #[test]
+fn repair_zero_fee_finish_requires_pickup() {
+    let (pool, path) = test_pool();
+    let auth = admin(&pool);
+    let model = service::list_models(&pool)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let draft = RepairDraft {
+        customer_name: "保修客户".into(),
+        phone: "13800000099".into(),
+        model_id: model.id,
+        imei: "IMEI-FREE-001".into(),
+        fault_desc: "保修期检测".into(),
+    };
+    let order = service::create_repair(&pool, &auth, &draft).unwrap();
+    service::start_inspect(&pool, &auth, &order).unwrap();
+    service::set_quote(
+        &pool,
+        &auth,
+        &order,
+        &[QuoteItem {
+            part_id: None,
+            name: "保内工时".into(),
+            qty: 1,
+            unit_price: 0,
+            is_labor: true,
+        }],
+    )
+    .unwrap();
+    service::confirm_quote(&pool, &auth, &order).unwrap();
+    service::finish_repair(&pool, &auth, &order, 0).unwrap();
+    let detail = service::repair_detail(&pool, &auth, &order).unwrap();
+    assert_eq!(detail.status, RepairStatus::Ready);
+    assert_eq!(detail.final_fee, 0);
+    assert_eq!(detail.paid, 0);
+    service::pickup_repair(&pool, &auth, &order).unwrap();
+    let detail = service::repair_detail(&pool, &auth, &order).unwrap();
+    assert_eq!(detail.status, RepairStatus::Done);
+    assert!(detail.warranty_end.is_some());
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn repair_auto_outbound_and_pickup_flow() {
+    let (pool, path) = test_pool();
+    let auth = admin(&pool);
+    let model = service::list_models(&pool)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let part_id = {
+        let draft = PartDraft {
+            sku: "AUTO-001".into(),
+            barcode: String::new(),
+            name: "电池总成".into(),
+            category: "电池".into(),
+            brand: "Apple".into(),
+            sale_price: 12000,
+            min_qty: 1,
+            compat_models: vec![model.id.clone()],
+            cost_price: 0,
+            specification: String::new(),
+            initial_stock: 0,
+            expiry_date: 90,
+            remarks: String::new(),
+        };
+        service::save_part(&pool, &auth, &draft, None).unwrap();
+        service::list_parts(&pool, "AUTO-001").unwrap().remove(0).id
+    };
+    let po = service::create_purchase(
+        &pool,
+        &auth,
+        "自动出库供应商",
+        &[ReceiveLine {
+            part_id: part_id.clone(),
+            qty: 5,
+            unit_cost: 8000,
+        }],
+    )
+    .unwrap();
+    service::receive_purchase(
+        &pool,
+        &auth,
+        &po,
+        &[ReceiveLine {
+            part_id: part_id.clone(),
+            qty: 5,
+            unit_cost: 8000,
+        }],
+    )
+    .unwrap();
+
+    let draft = RepairDraft {
+        customer_name: "自动出库客户".into(),
+        phone: "13800000200".into(),
+        model_id: model.id,
+        imei: "IMEI-AUTO-001".into(),
+        fault_desc: "更换电池".into(),
+    };
+    let order = service::create_repair(&pool, &auth, &draft).unwrap();
+    service::start_inspect(&pool, &auth, &order).unwrap();
+    service::set_quote(
+        &pool,
+        &auth,
+        &order,
+        &[
+            QuoteItem {
+                part_id: Some(part_id.clone()),
+                name: "电池总成".into(),
+                qty: 1,
+                unit_price: 12000,
+                is_labor: false,
+            },
+            QuoteItem {
+                part_id: None,
+                name: "工时费".into(),
+                qty: 1,
+                unit_price: 1000,
+                is_labor: true,
+            },
+        ],
+    )
+    .unwrap();
+    service::confirm_quote(&pool, &auth, &order).unwrap();
+    let before = service::list_parts(&pool, "AUTO-001").unwrap()[0].qty;
+    assert_eq!(before, 5);
+
+    service::finish_repair(&pool, &auth, &order, 13000).unwrap();
+    let detail = service::repair_detail(&pool, &auth, &order).unwrap();
+    assert_eq!(detail.status, RepairStatus::Ready);
+    assert_eq!(detail.parts_cost, 8000);
+    assert_eq!(detail.usages.len(), 1);
+    let after = service::list_parts(&pool, "AUTO-001").unwrap()[0].qty;
+    assert_eq!(after, 4);
+    assert!(detail.warranty_end.is_none());
+
+    assert!(service::pickup_repair(&pool, &auth, &order).is_err());
+    service::pay_repair(&pool, &auth, &order, 13000, PaymentMethod::Cash).unwrap();
+    assert_eq!(
+        service::repair_detail(&pool, &auth, &order).unwrap().status,
+        RepairStatus::Ready
+    );
+    service::pickup_repair(&pool, &auth, &order).unwrap();
+    let detail = service::repair_detail(&pool, &auth, &order).unwrap();
+    assert_eq!(detail.status, RepairStatus::Done);
+    assert!(detail.warranty_end.is_some());
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn repair_list_includes_unassigned_for_admin() {
+    let (pool, path) = test_pool();
+    let auth = admin(&pool);
+    let model = service::list_models(&pool)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let draft = RepairDraft {
+        customer_name: "新工单客户".into(),
+        phone: "13800000100".into(),
+        model_id: model.id,
+        imei: "IMEI-NEW-001".into(),
+        fault_desc: "新机检测".into(),
+    };
+    let order = service::create_repair(&pool, &auth, &draft).unwrap();
+    let rows = service::list_repairs(&pool, &auth, "", None).unwrap();
+    assert!(rows.iter().any(|r| r.id == order));
+    let pending = service::list_repairs(&pool, &auth, "", Some(RepairStatus::Pending)).unwrap();
+    assert!(pending.iter().any(|r| r.id == order));
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn sale_credit_repay_and_void() {
     let (pool, path) = test_pool();
     let auth = admin(&pool);
     let draft = PartDraft {
         sku: "CABLE-001".into(),
+        barcode: String::new(),
         name: "数据线".into(),
         category: "耗材".into(),
         brand: String::new(),
         sale_price: 2500,
         min_qty: 0,
         compat_models: vec![],
+        cost_price: 0,
+        specification: String::new(),
+        initial_stock: 0,
+        expiry_date: 90,
+        remarks: String::new(),
     };
     service::save_part(&pool, &auth, &draft, None).unwrap();
     let part = service::list_parts(&pool, "CABLE-001").unwrap().remove(0);
@@ -193,11 +384,1356 @@ fn sale_credit_repay_and_void() {
         }],
         PaymentMethod::Cash,
         0,
+        0,
         None,
     )
     .unwrap();
     service::repay_credit(&pool, &auth, &sale, 2500, PaymentMethod::Cash).unwrap();
     let sales = service::list_sales(&pool, &auth).unwrap();
     assert_eq!(sales[0].status, "paid");
+    let _ = std::fs::remove_file(path);
+}
+
+fn add_part(pool: &SqlitePool, auth: &AuthContext, sku: &str, price: Cents) -> String {
+    let draft = PartDraft {
+        sku: sku.into(),
+        barcode: String::new(),
+        name: format!("测试配件 {sku}"),
+        category: "屏幕".into(),
+        brand: "Apple".into(),
+        sale_price: price,
+        min_qty: 1,
+        compat_models: vec![],
+        cost_price: 0,
+        specification: String::new(),
+        initial_stock: 0,
+        expiry_date: 90,
+        remarks: String::new(),
+    };
+    service::save_part(pool, auth, &draft, None).unwrap();
+    service::list_parts(pool, sku).unwrap().remove(0).id
+}
+
+fn stock_in(pool: &SqlitePool, auth: &AuthContext, part_id: &str, qty: i64, cost: Cents) -> String {
+    let po = service::create_purchase(
+        pool,
+        auth,
+        "测试供应商",
+        &[ReceiveLine {
+            part_id: part_id.to_string(),
+            qty,
+            unit_cost: cost,
+        }],
+    )
+    .unwrap();
+    service::receive_purchase(
+        pool,
+        auth,
+        &po,
+        &[ReceiveLine {
+            part_id: part_id.to_string(),
+            qty,
+            unit_cost: cost,
+        }],
+    )
+    .unwrap();
+    po
+}
+
+#[test]
+fn settings_passwords_and_users() {
+    let (pool, path) = test_pool();
+    let auth = admin(&pool);
+    assert!(service::change_password(&pool, &auth, "wrong", "newpass123").is_err());
+    service::change_password(&pool, &auth, "admin123", "newpass123").unwrap();
+    assert!(service::login(&pool, "admin", "admin123").is_err());
+    assert!(service::login(&pool, "admin", "newpass123").is_ok());
+
+    let s = StoreSettings {
+        store_name: "测试门店".into(),
+        warranty_days: 30,
+        warranty_terms: "保修 30 天".into(),
+    };
+    service::save_settings(&pool, &auth, &s).unwrap();
+    let loaded = service::load_settings(&pool).unwrap();
+    assert_eq!(loaded.store_name, "测试门店");
+    assert_eq!(loaded.warranty_days, 30);
+    assert_eq!(loaded.warranty_terms, "保修 30 天");
+
+    let draft = UserDraft {
+        username: "tech01".into(),
+        display_name: "技师一".into(),
+        password: "tech123".into(),
+        role: Role::Technician,
+        commission_rate: 1000,
+        active: true,
+        email: String::new(),
+        phone: String::new(),
+    };
+    service::save_user(&pool, &auth, None, &draft).unwrap();
+    let users = service::list_users(&pool, &auth).unwrap();
+    assert!(users
+        .iter()
+        .any(|u| u.username == "tech01" && u.role == Role::Technician && u.active));
+    assert!(service::login(&pool, "tech01", "tech123").is_ok());
+
+    let admin_row = users.into_iter().find(|u| u.username == "admin").unwrap();
+    let disable_self = UserDraft {
+        username: admin_row.username.clone(),
+        display_name: admin_row.display_name.clone(),
+        password: String::new(),
+        role: Role::Admin,
+        commission_rate: 0,
+        active: false,
+        email: String::new(),
+        phone: String::new(),
+    };
+    assert!(service::save_user(&pool, &auth, Some(&admin_row.id), &disable_self).is_err());
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn stock_adjust_scrap_reverse_stocktake() {
+    let (pool, path) = test_pool();
+    let auth = admin(&pool);
+    let part = add_part(&pool, &auth, "STK-001", 2500);
+    stock_in(&pool, &auth, &part, 10, 1000);
+
+    service::adjust_stock(&pool, &auth, &part, 5, "盘盈补齐").unwrap();
+    service::adjust_stock(&pool, &auth, &part, -3, "修正数量").unwrap();
+    service::scrap_stock(&pool, &auth, &part, 2, "损坏报废").unwrap();
+    assert_eq!(service::list_parts(&pool, "STK-001").unwrap()[0].qty, 10);
+
+    let moves = service::list_stock_moves(&pool, &auth, Some(&part), "").unwrap();
+    assert!(moves.iter().any(|m| m.move_type == "ADJUST"));
+    let scrap_id = moves
+        .iter()
+        .find(|m| m.move_type == "OUT_SCRAP")
+        .unwrap()
+        .id
+        .clone();
+    service::reverse_stock_move(&pool, &auth, &scrap_id, "误报废冲销").unwrap();
+    assert_eq!(service::list_parts(&pool, "STK-001").unwrap()[0].qty, 12);
+    assert!(service::reverse_stock_move(&pool, &auth, &scrap_id, "重复冲销").is_err());
+    assert!(service::adjust_stock(&pool, &auth, &part, -100, "超量出库").is_err());
+
+    let st = service::create_stocktake(&pool, &auth).unwrap();
+    assert!(service::create_stocktake(&pool, &auth).is_err());
+    let items = service::stocktake_detail(&pool, &auth, &st).unwrap();
+    let item = items.iter().find(|i| i.part_id == part).unwrap();
+    assert_eq!(item.system_qty, 12);
+    assert_eq!(item.current_qty, 12);
+    service::confirm_stocktake(&pool, &auth, &st, &[(part.clone(), 8)]).unwrap();
+    assert_eq!(service::list_parts(&pool, "STK-001").unwrap()[0].qty, 8);
+    assert!(service::confirm_stocktake(&pool, &auth, &st, &[(part.clone(), 8)]).is_err());
+    let list = service::list_stocktakes(&pool, &auth).unwrap();
+    assert_eq!(list[0].status, "confirmed");
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn purchase_validation_receive_return_cancel() {
+    let (pool, path) = test_pool();
+    let auth = admin(&pool);
+    let part = add_part(&pool, &auth, "PO-001", 3000);
+    assert!(service::create_purchase(&pool, &auth, "S", &[]).is_err());
+    assert!(service::create_purchase(
+        &pool,
+        &auth,
+        "S",
+        &[ReceiveLine {
+            part_id: part.clone(),
+            qty: 0,
+            unit_cost: 1000
+        }]
+    )
+    .is_err());
+
+    let po = service::create_purchase(
+        &pool,
+        &auth,
+        "供应商A",
+        &[ReceiveLine {
+            part_id: part.clone(),
+            qty: 5,
+            unit_cost: 1000,
+        }],
+    )
+    .unwrap();
+    service::cancel_purchase(&pool, &auth, &po).unwrap();
+    assert!(service::receive_purchase(
+        &pool,
+        &auth,
+        &po,
+        &[ReceiveLine {
+            part_id: part.clone(),
+            qty: 1,
+            unit_cost: 1000
+        }]
+    )
+    .is_err());
+
+    let po2 = service::create_purchase(
+        &pool,
+        &auth,
+        "供应商A",
+        &[ReceiveLine {
+            part_id: part.clone(),
+            qty: 5,
+            unit_cost: 1000,
+        }],
+    )
+    .unwrap();
+    service::receive_purchase(
+        &pool,
+        &auth,
+        &po2,
+        &[ReceiveLine {
+            part_id: part.clone(),
+            qty: 2,
+            unit_cost: 1000,
+        }],
+    )
+    .unwrap();
+    let d = service::purchase_detail(&pool, &auth, &po2).unwrap();
+    assert_eq!(d.status, "partial");
+    assert_eq!(d.items[0].received_qty, 2);
+    assert!(service::receive_purchase(
+        &pool,
+        &auth,
+        &po2,
+        &[ReceiveLine {
+            part_id: part.clone(),
+            qty: 4,
+            unit_cost: 1000
+        }]
+    )
+    .is_err());
+    service::receive_purchase(
+        &pool,
+        &auth,
+        &po2,
+        &[ReceiveLine {
+            part_id: part.clone(),
+            qty: 3,
+            unit_cost: 1000,
+        }],
+    )
+    .unwrap();
+    let d = service::purchase_detail(&pool, &auth, &po2).unwrap();
+    assert_eq!(d.status, "received");
+    assert_eq!(d.total, 5000);
+    assert!(service::cancel_purchase(&pool, &auth, &po2).is_err());
+
+    service::return_purchase(
+        &pool,
+        &auth,
+        &po2,
+        &[ReceiveLine {
+            part_id: part.clone(),
+            qty: 2,
+            unit_cost: 1000,
+        }],
+    )
+    .unwrap();
+    assert!(service::return_purchase(
+        &pool,
+        &auth,
+        &po2,
+        &[ReceiveLine {
+            part_id: part.clone(),
+            qty: 4,
+            unit_cost: 1000
+        }]
+    )
+    .is_err());
+    let d = service::purchase_detail(&pool, &auth, &po2).unwrap();
+    assert_eq!(d.items[0].returned_qty, 2);
+    assert_eq!(service::list_parts(&pool, "PO-001").unwrap()[0].qty, 3);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn sale_discount_return_credit_void_rules() {
+    let (pool, path) = test_pool();
+    let auth = admin(&pool);
+    let part = add_part(&pool, &auth, "SALE-001", 2500);
+    stock_in(&pool, &auth, &part, 10, 1000);
+
+    let sale = service::create_sale(
+        &pool,
+        &auth,
+        &[SaleItem {
+            part_id: part.clone(),
+            name: "测试配件 SALE-001".into(),
+            qty: 2,
+            unit_price: 2500,
+        }],
+        PaymentMethod::Cash,
+        4500,
+        500,
+        None,
+    )
+    .unwrap();
+    let d = service::sale_detail(&pool, &auth, &sale).unwrap();
+    assert_eq!(d.total, 4500);
+    assert_eq!(d.discount, 500);
+    assert_eq!(d.status, "paid");
+    assert_eq!(service::list_parts(&pool, "SALE-001").unwrap()[0].qty, 8);
+    assert!(service::create_sale(
+        &pool,
+        &auth,
+        &[SaleItem {
+            part_id: part.clone(),
+            name: "x".into(),
+            qty: 1,
+            unit_price: 1000
+        }],
+        PaymentMethod::Cash,
+        1000,
+        2000,
+        None
+    )
+    .is_err());
+    assert!(service::create_sale(
+        &pool,
+        &auth,
+        &[SaleItem {
+            part_id: part.clone(),
+            name: "x".into(),
+            qty: 1,
+            unit_price: 1000
+        }],
+        PaymentMethod::Cash,
+        1200,
+        0,
+        None
+    )
+    .is_err());
+
+    let item_id = d.items[0].id.clone();
+    service::return_sale(&pool, &auth, &sale, &[(item_id.clone(), 1)], PaymentMethod::Cash).unwrap();
+    let d = service::sale_detail(&pool, &auth, &sale).unwrap();
+    assert_eq!(d.status, "partial_return");
+    assert_eq!(d.paid, 2000);
+    assert_eq!(service::list_parts(&pool, "SALE-001").unwrap()[0].qty, 9);
+    service::return_sale(&pool, &auth, &sale, &[(item_id, 1)], PaymentMethod::Cash).unwrap();
+    let d = service::sale_detail(&pool, &auth, &sale).unwrap();
+    assert_eq!(d.status, "returned");
+    assert_eq!(d.paid, 0);
+    assert_eq!(service::list_parts(&pool, "SALE-001").unwrap()[0].qty, 10);
+    assert!(service::return_sale(
+        &pool,
+        &auth,
+        &sale,
+        &[(d.items[0].id.clone(), 1)],
+        PaymentMethod::Cash
+    )
+    .is_err());
+
+    let credit = service::create_sale(
+        &pool,
+        &auth,
+        &[SaleItem {
+            part_id: part.clone(),
+            name: "测试配件 SALE-001".into(),
+            qty: 1,
+            unit_price: 2500,
+        }],
+        PaymentMethod::Cash,
+        0,
+        0,
+        None,
+    )
+    .unwrap();
+    assert!(service::repay_credit(&pool, &auth, &credit, 0, PaymentMethod::Cash).is_err());
+    service::repay_credit(&pool, &auth, &credit, 1000, PaymentMethod::Cash).unwrap();
+    assert_eq!(service::sale_detail(&pool, &auth, &credit).unwrap().status, "credit");
+    service::repay_credit(&pool, &auth, &credit, 1500, PaymentMethod::Cash).unwrap();
+    assert_eq!(service::sale_detail(&pool, &auth, &credit).unwrap().status, "paid");
+    assert!(service::repay_credit(&pool, &auth, &credit, 1, PaymentMethod::Cash).is_err());
+
+    let qty_before = service::list_parts(&pool, "SALE-001").unwrap()[0].qty;
+    let voidable = service::create_sale(
+        &pool,
+        &auth,
+        &[SaleItem {
+            part_id: part.clone(),
+            name: "测试配件 SALE-001".into(),
+            qty: 1,
+            unit_price: 2500,
+        }],
+        PaymentMethod::Cash,
+        0,
+        0,
+        None,
+    )
+    .unwrap();
+    assert_eq!(service::list_parts(&pool, "SALE-001").unwrap()[0].qty, qty_before - 1);
+    service::void_sale(&pool, &auth, &voidable).unwrap();
+    assert_eq!(service::sale_detail(&pool, &auth, &voidable).unwrap().status, "void");
+    assert_eq!(service::list_parts(&pool, "SALE-001").unwrap()[0].qty, qty_before);
+    assert!(service::void_sale(&pool, &auth, &voidable).is_err());
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn repair_guards_reports_and_export() {
+    let (pool, path) = test_pool();
+    let auth = admin(&pool);
+    let s = StoreSettings {
+        store_name: "测试门店".into(),
+        warranty_days: 30,
+        warranty_terms: "保修 30 天".into(),
+    };
+    service::save_settings(&pool, &auth, &s).unwrap();
+    let part = add_part(&pool, &auth, "REP-001", 3200);
+    stock_in(&pool, &auth, &part, 5, 1000);
+    let model = service::list_models(&pool).unwrap().remove(0);
+
+    let bad = RepairDraft {
+        customer_name: "王先生".into(),
+        phone: String::new(),
+        model_id: model.id.clone(),
+        imei: String::new(),
+        fault_desc: "屏幕碎裂".into(),
+    };
+    assert!(service::create_repair(&pool, &auth, &bad).is_err());
+
+    let draft = RepairDraft {
+        customer_name: "王先生".into(),
+        phone: "13800000011".into(),
+        model_id: model.id.clone(),
+        imei: "IMEI-X1".into(),
+        fault_desc: "屏幕碎裂".into(),
+    };
+    let order = service::create_repair(&pool, &auth, &draft).unwrap();
+    let other_customer = RepairDraft {
+        customer_name: "李女士".into(),
+        phone: "13800000012".into(),
+        model_id: model.id.clone(),
+        imei: "IMEI-X1".into(),
+        fault_desc: "无法开机".into(),
+    };
+    assert!(service::create_repair(&pool, &auth, &other_customer).is_err());
+
+    service::start_inspect(&pool, &auth, &order).unwrap();
+    assert!(service::set_quote(&pool, &auth, &order, &[]).is_err());
+    service::set_quote(
+        &pool,
+        &auth,
+        &order,
+        &[
+            QuoteItem {
+                part_id: None,
+                name: "屏幕总成".into(),
+                qty: 1,
+                unit_price: 3200,
+                is_labor: false,
+            },
+            QuoteItem {
+                part_id: None,
+                name: "工时费".into(),
+                qty: 1,
+                unit_price: 1000,
+                is_labor: true,
+            },
+        ],
+    )
+    .unwrap();
+    service::confirm_quote(&pool, &auth, &order).unwrap();
+    assert!(service::consume_parts(
+        &pool,
+        &auth,
+        &order,
+        &[ConsumeItem {
+            part_id: part.clone(),
+            name: "屏幕总成".into(),
+            qty: 0,
+            charge_type: ChargeType::Normal
+        }]
+    )
+    .is_err());
+    service::consume_parts(
+        &pool,
+        &auth,
+        &order,
+        &[ConsumeItem {
+            part_id: part.clone(),
+            name: "屏幕总成".into(),
+            qty: 1,
+            charge_type: ChargeType::Normal,
+        }],
+    )
+    .unwrap();
+    assert!(service::finish_repair(&pool, &auth, &order, -1).is_err());
+    service::finish_repair(&pool, &auth, &order, 3000).unwrap();
+    assert!(service::pay_repair(&pool, &auth, &order, 0, PaymentMethod::Cash).is_err());
+    assert!(service::pay_repair(&pool, &auth, &order, 4000, PaymentMethod::Cash).is_err());
+    service::pay_repair(&pool, &auth, &order, 1000, PaymentMethod::Cash).unwrap();
+    assert_eq!(
+        service::repair_detail(&pool, &auth, &order).unwrap().status,
+        RepairStatus::Ready
+    );
+    service::pay_repair(&pool, &auth, &order, 2000, PaymentMethod::Cash).unwrap();
+    assert_eq!(
+        service::repair_detail(&pool, &auth, &order).unwrap().status,
+        RepairStatus::Ready
+    );
+    service::pickup_repair(&pool, &auth, &order).unwrap();
+    let detail = service::repair_detail(&pool, &auth, &order).unwrap();
+    assert_eq!(detail.status, RepairStatus::Done);
+    assert_eq!(detail.paid, 3000);
+    assert!(detail.warranty_end.is_some());
+    assert!(service::refund_repair(&pool, &auth, &order, 4000, PaymentMethod::Cash).is_err());
+    service::refund_repair(&pool, &auth, &order, 500, PaymentMethod::Cash).unwrap();
+    {
+        let conn = pool.get().unwrap();
+        let terms: String = conn
+            .query_row(
+                "SELECT terms FROM warranties WHERE order_id=?1",
+                [&order],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(terms, "保修 30 天");
+    }
+
+    // 技师仅可操作自己的工单
+    let tech_draft = |name: &str| UserDraft {
+        username: name.into(),
+        display_name: name.into(),
+        password: "tech123".into(),
+        role: Role::Technician,
+        commission_rate: 1000,
+        active: true,
+        email: String::new(),
+        phone: String::new(),
+    };
+    service::save_user(&pool, &auth, None, &tech_draft("t1")).unwrap();
+    service::save_user(&pool, &auth, None, &tech_draft("t2")).unwrap();
+    let t1 = service::login(&pool, "t1", "tech123").unwrap();
+    let t2 = service::login(&pool, "t2", "tech123").unwrap();
+    let t_order = service::create_repair(&pool, &t1, &draft).unwrap();
+    assert!(service::start_inspect(&pool, &t2, &t_order).is_err());
+    service::start_inspect(&pool, &t1, &t_order).unwrap();
+
+    service::create_sale(
+        &pool,
+        &auth,
+        &[SaleItem {
+            part_id: part.clone(),
+            name: "测试配件 REP-001".into(),
+            qty: 1,
+            unit_price: 2500,
+        }],
+        PaymentMethod::Cash,
+        2500,
+        0,
+        None,
+    )
+    .unwrap();
+    let reports = service::reports(&pool, &auth).unwrap();
+    assert_eq!(reports.repair_count, 1);
+    assert_eq!(reports.sale_count, 1);
+    assert_eq!(reports.repair_revenue, 3000);
+    assert_eq!(reports.sale_revenue, 2500);
+    assert_eq!(reports.repair_profit, 2000);
+    assert_eq!(reports.sale_profit, 1500);
+    assert_eq!(reports.gross_profit, 3500);
+    assert_eq!(reports.tech_perf.len(), 1);
+    let export = service::export_report_csv(&pool, &auth).unwrap();
+    let export_path = PathBuf::from(&export);
+    assert!(export_path.exists());
+    let content = std::fs::read_to_string(&export_path).unwrap();
+    assert!(content.contains("今日营收"));
+    let _ = std::fs::remove_file(export_path);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn design_doc_schema_and_seed_data() {
+    let (pool, path) = test_pool();
+    let conn = pool.get().unwrap();
+
+    let tables = [
+        "employee_roles",
+        "customer_categories",
+        "customer_levels",
+        "supplier_categories",
+        "warehouses",
+        "stores",
+        "payment_methods",
+        "product_categories",
+        "product_brands",
+        "product_models",
+        "product_specifications",
+        "product_images",
+        "repair_project_categories",
+        "repair_projects",
+        "repair_progresses",
+        "recycle_orders",
+        "income_expense_items",
+        "income_expenses",
+        "notification_templates",
+    ];
+    for t in tables {
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                [t],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "missing table {t}");
+    }
+
+    let views = [
+        "product_stocks",
+        "product_purchases",
+        "product_sales",
+        "repair_order_products",
+        "operation_logs",
+    ];
+    for v in views {
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='view' AND name=?1",
+                [v],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "missing view {v}");
+    }
+
+    let has_col = |table: &str, col: &str| -> bool {
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            let name: String = row.get(1).unwrap();
+            if name == col {
+                return true;
+            }
+        }
+        false
+    };
+    let required_cols = [
+        ("users", "email"),
+        ("users", "phone"),
+        ("users", "entry_time"),
+        ("users", "leave_time"),
+        ("users", "updated_at"),
+        ("customers", "customer_type"),
+        ("customers", "level_id"),
+        ("customers", "contact_person"),
+        ("customers", "email"),
+        ("customers", "address"),
+        ("suppliers", "category_id"),
+        ("suppliers", "contact_person"),
+        ("suppliers", "address"),
+        ("suppliers", "created_at"),
+        ("parts", "model_id"),
+        ("parts", "specification_id"),
+        ("parts", "initial_stock"),
+        ("parts", "expiry_date"),
+        ("parts", "remarks"),
+        ("purchase_orders", "purchaser_id"),
+        ("purchase_orders", "payment_method_id"),
+        ("purchase_orders", "payment_status"),
+        ("purchase_orders", "warehouse_id"),
+        ("purchase_orders", "store_id"),
+        ("orders", "salesperson_id"),
+        ("orders", "payment_method_id"),
+        ("orders", "payment_status"),
+        ("orders", "warehouse_id"),
+        ("orders", "store_id"),
+        ("inventory", "warehouse_id"),
+        ("inventory", "store_id"),
+        ("inventory", "stock_status"),
+        ("repair_orders", "serial_number"),
+        ("repair_orders", "repair_project_id"),
+        ("repair_orders", "remarks"),
+    ];
+    for (table, col) in required_cols {
+        assert!(has_col(table, col), "missing column {table}.{col}");
+    }
+
+    let seeded = [
+        ("employee_roles", 5i64),
+        ("customer_categories", 3),
+        ("customer_levels", 4),
+        ("supplier_categories", 4),
+        ("warehouses", 2),
+        ("stores", 2),
+        ("payment_methods", 4),
+        ("product_categories", 10),
+        ("product_brands", 8),
+        ("product_specifications", 9),
+        ("repair_project_categories", 7),
+        ("repair_projects", 10),
+        ("repair_progresses", 9),
+        ("income_expense_items", 10),
+        ("notification_templates", 4),
+    ];
+    for (table, min) in seeded {
+        let n: i64 = conn
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        assert!(n >= min, "{table} seeded {n}, expect >= {min}");
+    }
+    let default_cash: i64 = conn
+        .query_row(
+            "SELECT is_default FROM payment_methods WHERE id='cash'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(default_cash, 1);
+    let settings_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM settings", [], |r| r.get(0))
+        .unwrap();
+    assert!(settings_count >= 3);
+    let models_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM models", [], |r| r.get(0))
+        .unwrap();
+    assert!(models_count >= 15);
+    drop(conn);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn finance_recycle_customer_and_part_extensions() {
+    let (pool, path) = test_pool();
+    let auth = admin(&pool);
+
+    let dicts = service::list_dictionaries(&pool).unwrap();
+    assert!(!dicts.stores.is_empty());
+    assert!(!dicts.payment_methods.is_empty());
+    let income_item = dicts
+        .income_expense_items
+        .iter()
+        .find(|(_, _, t)| t == "income" || t == "both")
+        .unwrap()
+        .0
+        .clone();
+    let expense_item = dicts
+        .income_expense_items
+        .iter()
+        .find(|(_, _, t)| t == "expense" || t == "both")
+        .unwrap()
+        .0
+        .clone();
+    let method_id = dicts.payment_methods[0].0.clone();
+    let store_id = dicts.stores[0].0.clone();
+
+    service::create_income_expense(
+        &pool, &auth, "income", &income_item, 50000, &method_id, &store_id, "测试收入",
+    )
+    .unwrap();
+    service::create_income_expense(
+        &pool, &auth, "expense", &expense_item, 12000, &method_id, &store_id, "测试支出",
+    )
+    .unwrap();
+    let rows = service::list_income_expenses(&pool, &auth).unwrap();
+    assert!(rows
+        .iter()
+        .any(|r| r.kind == "income" && r.amount == 50000 && r.remarks == "测试收入"));
+    assert!(rows
+        .iter()
+        .any(|r| r.kind == "expense" && r.amount == 12000 && r.remarks == "测试支出"));
+    assert!(service::create_income_expense(
+        &pool, &auth, "income", &expense_item, 100, &method_id, &store_id, "",
+    )
+    .is_err());
+
+    let draft = PartDraft {
+        sku: "REC-001".into(),
+        barcode: String::new(),
+        name: "回收屏幕".into(),
+        category: "屏幕".into(),
+        brand: "Apple".into(),
+        sale_price: 30000,
+        min_qty: 1,
+        compat_models: vec![],
+        cost_price: 15000,
+        specification: "原装拆机".into(),
+        initial_stock: 2,
+        expiry_date: 180,
+        remarks: "期初两件".into(),
+    };
+    service::save_part(&pool, &auth, &draft, None).unwrap();
+    let part = service::list_parts(&pool, "REC-001").unwrap().remove(0);
+    assert_eq!(part.qty, 2);
+    assert_eq!(part.specification, "原装拆机");
+    assert_eq!(part.initial_stock, 2);
+    assert_eq!(part.expiry_date, 180);
+    assert_eq!(part.cost_price, 15000);
+    assert!(service::list_dictionaries(&pool)
+        .unwrap()
+        .product_specifications
+        .iter()
+        .any(|(_, n)| n == "原装拆机"));
+
+    service::add_dictionary_item(&pool, &auth, 0, "合作客户", "").unwrap();
+    assert!(service::list_dictionaries(&pool)
+        .unwrap()
+        .customer_categories
+        .iter()
+        .any(|(_, n)| n == "合作客户"));
+    assert!(service::add_dictionary_item(&pool, &auth, 0, "合作客户", "").is_err());
+    service::add_dictionary_item(&pool, &auth, 11, "自定义维修", "12.50").unwrap();
+    let dicts = service::list_dictionaries(&pool).unwrap();
+    assert!(dicts
+        .repair_projects
+        .iter()
+        .any(|(_, n, cost)| n == "自定义维修" && *cost == 1250));
+    service::add_dictionary_item(&pool, &auth, 13, "测试收入项", "income").unwrap();
+    assert!(service::list_dictionaries(&pool)
+        .unwrap()
+        .income_expense_items
+        .iter()
+        .any(|(_, n, t)| n == "测试收入项" && t == "income"));
+    service::add_dictionary_item(&pool, &auth, 14, "测试模板", "内容 {name}").unwrap();
+    assert!(service::add_dictionary_item(&pool, &auth, 15, "日志", "").is_err());
+
+    let recycle_id = service::create_recycle_order(
+        &pool,
+        &auth,
+        "回收客户",
+        "13800001111",
+        "SN-123",
+        &part.id,
+        2,
+        5000,
+        "旧屏回收",
+    )
+    .unwrap();
+    assert!(!recycle_id.is_empty());
+    let recycles = service::list_recycle_orders(&pool, &auth).unwrap();
+    assert!(recycles.iter().any(|r| r.customer == "回收客户"
+        && r.quantity == 2
+        && r.price == 5000
+        && r.part_name == "回收屏幕"));
+    let part_after = service::list_parts(&pool, "REC-001").unwrap().remove(0);
+    assert_eq!(part_after.qty, 4);
+    let moves = service::list_stock_moves(&pool, &auth, None, "REC-001").unwrap();
+    assert!(moves
+        .iter()
+        .any(|m| m.move_type == "IN_RECYCLE" && m.qty == 2));
+    assert!(moves
+        .iter()
+        .any(|m| m.move_type == "IN_OPENING" && m.qty == 2));
+
+    let cust = CustomerDraft {
+        name: "回收客户".into(),
+        phone: "13800001111".into(),
+        note: "重点客户".into(),
+        category: "企业客户".into(),
+        level: "VIP客户".into(),
+        contact_person: "王经理".into(),
+        email: "vip@example.com".into(),
+        address: "测试路 1 号".into(),
+    };
+    service::save_customer(&pool, &auth, &cust).unwrap();
+    let customers = service::list_customers(&pool, "13800001111").unwrap();
+    let c = customers.iter().find(|c| c.phone == "13800001111").unwrap();
+    assert_eq!(c.name, "回收客户");
+    assert_eq!(c.category, "企业客户");
+    assert_eq!(c.level, "VIP客户");
+    assert_eq!(c.contact_person, "王经理");
+    assert_eq!(c.email, "vip@example.com");
+    assert_eq!(c.address, "测试路 1 号");
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn dictionary_edit_and_delete() {
+    let (pool, path) = test_pool();
+    let auth = admin(&pool);
+
+    service::add_dictionary_item(&pool, &auth, 0, "待编辑类别", "").unwrap();
+    let id = service::list_dictionaries(&pool)
+        .unwrap()
+        .customer_categories
+        .into_iter()
+        .find(|(_, n)| n == "待编辑类别")
+        .unwrap()
+        .0;
+    service::update_dictionary_item(&pool, &auth, 0, &id, "已编辑类别", "").unwrap();
+    assert!(service::list_dictionaries(&pool)
+        .unwrap()
+        .customer_categories
+        .iter()
+        .any(|(_, n)| n == "已编辑类别"));
+    service::delete_dictionary_item(&pool, &auth, 0, &id).unwrap();
+    assert!(!service::list_dictionaries(&pool)
+        .unwrap()
+        .customer_categories
+        .iter()
+        .any(|(_, n)| n == "已编辑类别"));
+
+    service::add_dictionary_item(&pool, &auth, 11, "待编辑项目", "12.50").unwrap();
+    let id = service::list_dictionaries(&pool)
+        .unwrap()
+        .repair_projects
+        .into_iter()
+        .find(|(_, n, _)| n == "待编辑项目")
+        .unwrap()
+        .0;
+    service::update_dictionary_item(&pool, &auth, 11, &id, "已编辑项目", "20.00").unwrap();
+    assert!(service::list_dictionaries(&pool)
+        .unwrap()
+        .repair_projects
+        .iter()
+        .any(|(_, n, cost)| n == "已编辑项目" && *cost == 2000));
+    service::delete_dictionary_item(&pool, &auth, 11, &id).unwrap();
+
+    service::add_dictionary_item(&pool, &auth, 13, "待编辑收支", "income").unwrap();
+    let id = service::list_dictionaries(&pool)
+        .unwrap()
+        .income_expense_items
+        .into_iter()
+        .find(|(_, n, _)| n == "待编辑收支")
+        .unwrap()
+        .0;
+    service::update_dictionary_item(&pool, &auth, 13, &id, "已编辑收支", "expense").unwrap();
+    assert!(service::list_dictionaries(&pool)
+        .unwrap()
+        .income_expense_items
+        .iter()
+        .any(|(_, n, t)| n == "已编辑收支" && t == "expense"));
+    service::delete_dictionary_item(&pool, &auth, 13, &id).unwrap();
+
+    service::add_dictionary_item(&pool, &auth, 14, "待编辑模板", "模板内容 A").unwrap();
+    let id = service::list_dictionaries(&pool)
+        .unwrap()
+        .notification_templates
+        .into_iter()
+        .find(|(_, n, _)| n == "待编辑模板")
+        .unwrap()
+        .0;
+    service::update_dictionary_item(&pool, &auth, 14, &id, "已编辑模板", "模板内容 B").unwrap();
+    assert!(service::list_dictionaries(&pool)
+        .unwrap()
+        .notification_templates
+        .iter()
+        .any(|(_, n, c)| n == "已编辑模板" && c == "模板内容 B"));
+    service::delete_dictionary_item(&pool, &auth, 14, &id).unwrap();
+
+    service::add_dictionary_item(&pool, &auth, 0, "被引用类别", "").unwrap();
+    let id = service::list_dictionaries(&pool)
+        .unwrap()
+        .customer_categories
+        .into_iter()
+        .find(|(_, n)| n == "被引用类别")
+        .unwrap()
+        .0;
+    let draft = CustomerDraft {
+        name: "字典引用客户".into(),
+        phone: "13900002222".into(),
+        note: String::new(),
+        category: "被引用类别".into(),
+        level: "普通客户".into(),
+        contact_person: String::new(),
+        email: String::new(),
+        address: String::new(),
+    };
+    service::save_customer(&pool, &auth, &draft).unwrap();
+    assert!(service::delete_dictionary_item(&pool, &auth, 0, &id).is_err());
+    assert!(service::delete_dictionary_item(&pool, &auth, 15, "x").is_err());
+    assert!(service::update_dictionary_item(&pool, &auth, 15, "x", "y", "").is_err());
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn part_auto_sku_and_compat_resolution() {
+    let (pool, path) = test_pool();
+    let auth = admin(&pool);
+    let draft = PartDraft {
+        sku: String::new(),
+        barcode: "6901234567892".into(),
+        name: "自动编码屏幕".into(),
+        category: "屏幕总成".into(),
+        brand: "Apple".into(),
+        sale_price: 30000,
+        min_qty: 1,
+        compat_models: vec![
+            "Apple iPhone 13".into(),
+            "Mate 60".into(),
+            "未知型号X".into(),
+        ],
+        cost_price: 20000,
+        specification: "原装".into(),
+        initial_stock: 0,
+        expiry_date: 90,
+        remarks: String::new(),
+    };
+    service::save_part(&pool, &auth, &draft, None).unwrap();
+    let part = service::list_parts(&pool, "自动编码屏幕").unwrap().remove(0);
+    assert_eq!(part.sku, "PT00001");
+    assert_eq!(part.barcode, "6901234567892");
+    assert_eq!(part.category, "屏幕总成");
+    assert_eq!(part.brand, "Apple");
+    assert!(part.compat.contains("Apple iPhone 13"));
+    assert!(part.compat.contains("Huawei Mate 60"));
+    assert!(part.compat.contains("未知型号X"));
+
+    let mut draft2 = draft.clone();
+    draft2.name = "自动编码电池".into();
+    draft2.category = "电池".into();
+    draft2.compat_models = vec![];
+    assert!(service::save_part(&pool, &auth, &draft2, None).is_err());
+    draft2.barcode = "6901234567893".into();
+    service::save_part(&pool, &auth, &draft2, None).unwrap();
+    let part2 = service::list_parts(&pool, "自动编码电池").unwrap().remove(0);
+    assert_eq!(part2.sku, "PT00002");
+    assert_eq!(part2.barcode, "6901234567893");
+
+    let mut edit = draft2.clone();
+    edit.sku = String::new();
+    edit.name = "自动编码电池改".into();
+    service::save_part(&pool, &auth, &edit, Some(&part2.id)).unwrap();
+    let part2_after = service::list_parts(&pool, "自动编码电池改").unwrap().remove(0);
+    assert_eq!(part2_after.sku, "PT00002");
+    assert_eq!(part2_after.barcode, "6901234567893");
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn supplier_management_crud() {
+    let (pool, path) = test_pool();
+    let auth = admin(&pool);
+    let draft = SupplierDraft {
+        name: "测试供应商".into(),
+        phone: "13800003333".into(),
+        contact_person: "张三".into(),
+        category: "配件厂商".into(),
+        address: "华强北 1 号".into(),
+        note: "长期合作".into(),
+    };
+    let id = service::save_supplier(&pool, &auth, &draft, None).unwrap();
+    assert!(service::save_supplier(&pool, &auth, &draft, None).is_err());
+    let row = service::list_suppliers(&pool)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == id)
+        .unwrap();
+    assert_eq!(row.name, "测试供应商");
+    assert_eq!(row.category, "配件厂商");
+    assert_eq!(row.phone, "13800003333");
+    assert_eq!(row.contact_person, "张三");
+    assert_eq!(row.address, "华强北 1 号");
+    assert_eq!(row.note, "长期合作");
+
+    let mut edit = draft.clone();
+    edit.name = "测试供应商（改）".into();
+    edit.phone = "13900003333".into();
+    edit.category = "配件批发商".into();
+    service::save_supplier(&pool, &auth, &edit, Some(&id)).unwrap();
+    let row = service::list_suppliers(&pool)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == id)
+        .unwrap();
+    assert_eq!(row.name, "测试供应商（改）");
+    assert_eq!(row.phone, "13900003333");
+    assert_eq!(row.category, "配件批发商");
+
+    let part_draft = PartDraft {
+        sku: String::new(),
+        barcode: String::new(),
+        name: "供应商测试配件".into(),
+        category: "其他".into(),
+        brand: "其他".into(),
+        sale_price: 100,
+        min_qty: 0,
+        compat_models: vec![],
+        cost_price: 50,
+        specification: String::new(),
+        initial_stock: 0,
+        expiry_date: 90,
+        remarks: String::new(),
+    };
+    service::save_part(&pool, &auth, &part_draft, None).unwrap();
+    let part_id = service::list_parts(&pool, "供应商测试配件")
+        .unwrap()
+        .remove(0)
+        .id;
+    service::create_purchase(
+        &pool,
+        &auth,
+        "测试供应商（改）",
+        &[ReceiveLine {
+            part_id,
+            qty: 1,
+            unit_cost: 100,
+        }],
+    )
+    .unwrap();
+    assert!(service::delete_supplier(&pool, &auth, &id).is_err());
+
+    let other = SupplierDraft {
+        name: "另一家供应商".into(),
+        ..draft.clone()
+    };
+    let other_id = service::save_supplier(&pool, &auth, &other, None).unwrap();
+    let mut dup = edit.clone();
+    dup.name = "另一家供应商".into();
+    assert!(service::save_supplier(&pool, &auth, &dup, Some(&id)).is_err());
+    service::delete_supplier(&pool, &auth, &other_id).unwrap();
+    let free_id = service::save_supplier(
+        &pool,
+        &auth,
+        &SupplierDraft {
+            name: "可删除供应商".into(),
+            phone: String::new(),
+            contact_person: String::new(),
+            category: "其他".into(),
+            address: String::new(),
+            note: String::new(),
+        },
+        None,
+    )
+    .unwrap();
+    service::delete_supplier(&pool, &auth, &free_id).unwrap();
+    assert!(!service::list_suppliers(&pool)
+        .unwrap()
+        .iter()
+        .any(|s| s.id == free_id));
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn customer_update_and_delete() {
+    let (pool, path) = test_pool();
+    let auth = admin(&pool);
+    let draft = CustomerDraft {
+        name: "客户甲".into(),
+        phone: "13811110000".into(),
+        note: String::new(),
+        category: "个人客户".into(),
+        level: "普通客户".into(),
+        contact_person: String::new(),
+        email: String::new(),
+        address: String::new(),
+    };
+    service::save_customer(&pool, &auth, &draft).unwrap();
+    let cust = service::list_customers(&pool, "13811110000")
+        .unwrap()
+        .remove(0);
+    let mut edit = draft.clone();
+    edit.name = "客户甲改".into();
+    edit.phone = "13811110001".into();
+    edit.category = "企业客户".into();
+    edit.contact_person = "李四".into();
+    service::update_customer(&pool, &auth, &cust.id, &edit).unwrap();
+    let after = service::list_customers(&pool, "13811110001")
+        .unwrap()
+        .remove(0);
+    assert_eq!(after.id, cust.id);
+    assert_eq!(after.name, "客户甲改");
+    assert_eq!(after.category, "企业客户");
+    assert_eq!(after.contact_person, "李四");
+    assert!(service::list_customers(&pool, "13811110000")
+        .unwrap()
+        .is_empty());
+
+    let mut draft2 = draft.clone();
+    draft2.phone = "13811110002".into();
+    service::save_customer(&pool, &auth, &draft2).unwrap();
+    let mut dup = edit.clone();
+    dup.phone = "13811110002".into();
+    assert!(service::update_customer(&pool, &auth, &cust.id, &dup).is_err());
+    service::delete_customer(&pool, &auth, &cust.id).unwrap();
+
+    let mut free = draft.clone();
+    free.name = "可删除客户".into();
+    free.phone = "13811110003".into();
+    service::save_customer(&pool, &auth, &free).unwrap();
+    let free_row = service::list_customers(&pool, "13811110003")
+        .unwrap()
+        .remove(0);
+    // 无业务引用时应先验证可更新、再删除
+    let model = service::list_models(&pool)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let repair = RepairDraft {
+        customer_name: "可删除客户".into(),
+        phone: "13811110003".into(),
+        model_id: model.id,
+        imei: "IMEI-CUST-1".into(),
+        fault_desc: "屏幕损坏".into(),
+    };
+    service::create_repair(&pool, &auth, &repair).unwrap();
+    assert!(service::delete_customer(&pool, &auth, &free_row.id).is_err());
+
+    let mut no_ref = draft.clone();
+    no_ref.name = "无单据客户".into();
+    no_ref.phone = "13811110004".into();
+    service::save_customer(&pool, &auth, &no_ref).unwrap();
+    let no_ref_row = service::list_customers(&pool, "13811110004")
+        .unwrap()
+        .remove(0);
+    service::delete_customer(&pool, &auth, &no_ref_row.id).unwrap();
+    assert!(service::list_customers(&pool, "13811110004")
+        .unwrap()
+        .is_empty());
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn replace_consumed_part_updates_stock_and_cost() {
+    let (pool, path) = test_pool();
+    let auth = admin(&pool);
+    let model = service::list_models(&pool)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let make_part = |sku: &str, name: &str, cost: i64| {
+        let draft = PartDraft {
+            sku: sku.into(),
+            barcode: String::new(),
+            name: name.into(),
+            category: "配件".into(),
+            brand: "Apple".into(),
+            sale_price: 15000,
+            min_qty: 1,
+            compat_models: vec![model.id.clone()],
+            cost_price: 0,
+            specification: String::new(),
+            initial_stock: 0,
+            expiry_date: 90,
+            remarks: String::new(),
+        };
+        service::save_part(&pool, &auth, &draft, None).unwrap();
+        let id = service::list_parts(&pool, sku).unwrap().remove(0).id;
+        let po = service::create_purchase(
+            &pool,
+            &auth,
+            "修改领料供应商",
+            &[ReceiveLine {
+                part_id: id.clone(),
+                qty: 5,
+                unit_cost: cost,
+            }],
+        )
+        .unwrap();
+        service::receive_purchase(
+            &pool,
+            &auth,
+            &po,
+            &[ReceiveLine {
+                part_id: id.clone(),
+                qty: 5,
+                unit_cost: cost,
+            }],
+        )
+        .unwrap();
+        id
+    };
+    let part_a = make_part("REPL-001", "旧配件", 8000);
+    let part_b = make_part("REPL-002", "新配件", 5000);
+    let draft = RepairDraft {
+        customer_name: "修改领料客户".into(),
+        phone: "13800000201".into(),
+        model_id: model.id,
+        imei: "IMEI-REPL-001".into(),
+        fault_desc: "更换配件".into(),
+    };
+    let order = service::create_repair(&pool, &auth, &draft).unwrap();
+    service::start_inspect(&pool, &auth, &order).unwrap();
+    service::set_quote(
+        &pool,
+        &auth,
+        &order,
+        &[QuoteItem {
+            part_id: Some(part_a.clone()),
+            name: "旧配件".into(),
+            qty: 2,
+            unit_price: 30000,
+            is_labor: false,
+        }],
+    )
+    .unwrap();
+    service::confirm_quote(&pool, &auth, &order).unwrap();
+    service::consume_parts(
+        &pool,
+        &auth,
+        &order,
+        &[ConsumeItem {
+            part_id: part_a.clone(),
+            name: "旧配件".into(),
+            qty: 2,
+            charge_type: ChargeType::Normal,
+        }],
+    )
+    .unwrap();
+    let detail = service::repair_detail(&pool, &auth, &order).unwrap();
+    assert_eq!(detail.parts_cost, 16000);
+    let usage_id = detail.usage_details[0].id.clone();
+
+    // 换成另一种配件：旧配件回库、新配件出库
+    service::replace_consumed_part(
+        &pool,
+        &auth,
+        &order,
+        &usage_id,
+        &ConsumeItem {
+            part_id: part_b.clone(),
+            name: "新配件".into(),
+            qty: 2,
+            charge_type: ChargeType::Normal,
+        },
+    )
+    .unwrap();
+    let detail = service::repair_detail(&pool, &auth, &order).unwrap();
+    assert_eq!(detail.parts_cost, 10000);
+    assert_eq!(detail.usage_details.len(), 1);
+    assert_eq!(detail.usage_details[0].part_id.as_deref(), Some(part_b.as_str()));
+    assert_eq!(detail.usage_details[0].qty, 2);
+    assert_eq!(service::list_parts(&pool, "REPL-001").unwrap()[0].qty, 5);
+    assert_eq!(service::list_parts(&pool, "REPL-002").unwrap()[0].qty, 3);
+
+    // 同配件改数量：旧领料 2 件先退回，可改领 4 件
+    service::replace_consumed_part(
+        &pool,
+        &auth,
+        &order,
+        &usage_id,
+        &ConsumeItem {
+            part_id: part_b.clone(),
+            name: "新配件".into(),
+            qty: 4,
+            charge_type: ChargeType::Normal,
+        },
+    )
+    .unwrap();
+    let detail = service::repair_detail(&pool, &auth, &order).unwrap();
+    assert_eq!(detail.parts_cost, 20000);
+    assert_eq!(service::list_parts(&pool, "REPL-002").unwrap()[0].qty, 1);
+
+    // 库存不足时失败且事务回滚，原领料保持不变
+    assert!(service::replace_consumed_part(
+        &pool,
+        &auth,
+        &order,
+        &usage_id,
+        &ConsumeItem {
+            part_id: part_b.clone(),
+            name: "新配件".into(),
+            qty: 99,
+            charge_type: ChargeType::Normal,
+        },
+    )
+    .is_err());
+    let detail = service::repair_detail(&pool, &auth, &order).unwrap();
+    assert_eq!(detail.parts_cost, 20000);
+    assert_eq!(detail.usage_details[0].part_id.as_deref(), Some(part_b.as_str()));
+    assert_eq!(service::list_parts(&pool, "REPL-002").unwrap()[0].qty, 1);
     let _ = std::fs::remove_file(path);
 }

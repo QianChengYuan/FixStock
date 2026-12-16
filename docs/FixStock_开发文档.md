@@ -392,24 +392,81 @@ while let Ok(res) = self.backend.rx.try_recv() {
 
 ### 5.1 ER 概览
 
+> 依据 `migrations/001_init.sql`、`002_indexes.sql` 实际 schema 整理；标注 `ON DELETE CASCADE` 的关系表示随主表删除明细，其余外键默认为 `NO ACTION`（通过业务限制删除）。
+
+**客户 / 设备 / 机型**
+
 ```
-customers 1──n devices 1──n repair_orders
-suppliers 1──n purchase_orders 1──n purchase_items
-purchase_orders 1──n purchase_returns 1──n purchase_return_items
-parts 1──n stock_moves
-models 1──n devices；models n──n parts  (part_compat)
-parts 1──1 inventory
-repair_orders 1──n repair_quote_items   (报价：工时/配件)
-repair_orders 1──n repair_part_usages   (实际领料/用料)
-repair_orders 1──n repair_logs
-stock_moves 1──0..1 repair_part_usages  (领料流水)
-orders(零售) 1──n order_items
-orders 1──n sales_returns 1──n sales_return_items
-repair_orders 1──0..1 warranties
-repair_orders 0..1──n repair_orders  (parent_order_id：质保返修关联)
-users 1──n audit_logs
-payments n──1 (repair_orders | orders)  (多态引用：ref_type + ref_id)
+customers 1──n devices (customer_id, NOT NULL)
+models    1──n devices (model_id, NOT NULL)
+customers 1──n repair_orders (customer_id, NOT NULL)
+customers 0..1──n orders (customer_id, 可空：散客零售)
+models    n──n parts  via  part_compat(part_id, model_id)  （复合主键；删配件级联删兼容关系）
 ```
+
+**配件 / 库存**
+
+```
+parts 1──1 inventory            (part_id 同时为 PK/FK)
+parts 1──n stock_moves          (part_id)
+parts 1──n purchase_items / repair_quote_items / repair_part_usages
+         / order_items / stocktake_items / purchase_return_items / sales_return_items
+stock_moves 1──0..1 stock_moves (reversal_of UNIQUE，自关联：冲销流水 → 原流水)
+```
+
+**采购**
+
+```
+suppliers 0..1──n purchase_orders (supplier_id，可空)
+purchase_orders 1──n purchase_items   (ON DELETE CASCADE)
+purchase_orders 1──n purchase_returns (order_id)
+purchase_returns 1──n purchase_return_items (ON DELETE CASCADE)
+suppliers 0..1──n purchase_returns (supplier_id，可空)
+```
+
+**维修 / 质保**
+
+```
+repair_orders 1──n repair_quote_items   (报价：工时/配件，ON DELETE CASCADE；part_id 可空)
+repair_orders 1──n repair_part_usages   (实际领料/退料，ON DELETE CASCADE；part_id 可空=自带件)
+repair_orders 1──n repair_logs          (状态流转日志，ON DELETE CASCADE)
+repair_orders 1──0..1 warranties        (warranties.order_id UNIQUE)
+warranties    n──0..1 devices           (device_id，可空)
+repair_orders 0..1──n repair_orders     (parent_order_id：质保返修关联原工单)
+repair_orders n──0..1 warranties        (repair_orders.warranty_id，可空；与 warranties.order_id UNIQUE 互为反向引用)
+repair_orders 0..1──n users             (technician → users.id，可空)
+stock_moves   0..1──1 repair_part_usages (repair_part_usages.stock_move_id，仅消耗库存的领料写入)
+```
+
+**零售 / 退货**
+
+```
+orders 1──n order_items              (ON DELETE CASCADE)
+orders 1──n sales_returns            (order_id)
+sales_returns 1──n sales_return_items (ON DELETE CASCADE)
+sales_return_items n──1 order_items  (order_item_id，按原销售行退货)
+sales_return_items n──1 parts        (part_id)
+```
+
+**盘点 / 审计 / 支付**
+
+```
+stocktakes 1──n stocktake_items      (ON DELETE CASCADE；schema 已建表，业务暂未启用)
+stocktake_items n──1 parts           (part_id)
+users 0..1──n audit_logs             (user_id，可空)
+payments n──1 (repair_orders | orders) (多态引用：ref_type = 'repair' | 'sale' + ref_id，无外键约束)
+stock_moves 多态引用 ref_type + ref_id → purchase_orders('purchase') / repair_orders('repair')
+             / orders('sale') / purchase_returns('purchase_return') / sales_returns('sale_return')
+```
+
+**独立字典 / 系统表（无外键）**
+
+```
+settings(key, value)            sequences(name, prefix, current, width)
+schema_migrations(version)      users（另被 repair_orders.technician、audit_logs.user_id 引用）
+```
+
+> 说明：`repair_logs.operator`、`payments.operator`、`stock_moves.operator`、`purchase_returns.operator`、`sales_returns.operator` 为文本快照，不建外键；仅 `repair_orders.technician` 与 `audit_logs.user_id` 真正引用 `users(id)`。
 
 ### 5.2 核心表 DDL
 

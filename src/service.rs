@@ -1,4 +1,4 @@
-use crate::db::{now_str, verify_password, SqlitePool};
+use crate::db::{hash_password, now_str, verify_password, SqlitePool};
 use crate::domain::*;
 use crate::error::{ensure, AppError, Result};
 use crate::repo;
@@ -22,6 +22,70 @@ fn add_payment(
     Ok(())
 }
 
+fn setting_get(conn: &rusqlite::Connection, key: &str, default: &str) -> String {
+    conn.query_row(
+        "SELECT value FROM settings WHERE key=?1",
+        [key],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| default.to_string())
+}
+
+fn setting_set(tx: &rusqlite::Transaction, key: &str, value: &str) -> Result<()> {
+    tx.execute(
+        "INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
+fn ensure_own_order(
+    tx: &rusqlite::Transaction,
+    auth: &AuthContext,
+    order_id: &str,
+) -> Result<()> {
+    if auth.role == Role::Technician {
+        let tech = repo::technician_of(tx, order_id)?;
+        ensure(tech.as_deref() == Some(auth.user_id.as_str()), "仅可操作自己的工单")?;
+    }
+    Ok(())
+}
+
+fn repair_net_paid(tx: &rusqlite::Transaction, order_id: &str) -> Result<Cents> {
+    tx.query_row(
+        "SELECT COALESCE((SELECT SUM(amount) FROM payments WHERE ref_type='repair' AND ref_id=?1 AND kind IN ('deposit','payment')),0)
+                - COALESCE((SELECT SUM(amount) FROM payments WHERE ref_type='repair' AND ref_id=?1 AND kind='refund'),0)",
+        [order_id],
+        |r| r.get(0),
+    )
+    .map_err(Into::into)
+}
+
+fn load_payments(
+    conn: &rusqlite::Connection,
+    ref_type: &str,
+    ref_id: &str,
+) -> Result<Vec<PaymentRow>> {
+    let mut s = conn.prepare(
+        "SELECT kind,method,amount,COALESCE(operator,''),COALESCE(note,''),created_at FROM payments WHERE ref_type=?1 AND ref_id=?2 ORDER BY created_at",
+    )?;
+    let rows = s.query_map(params![ref_type, ref_id], |r| {
+        Ok(PaymentRow {
+            kind: r.get(0)?,
+            method: r.get(1)?,
+            amount: r.get(2)?,
+            operator: r.get(3)?,
+            note: r.get(4)?,
+            created_at: r.get(5)?,
+        })
+    })?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}
+
 pub fn login(pool: &SqlitePool, username: &str, password: &str) -> Result<AuthContext> {
     let conn = pool.get()?;
     let (id, role, hash): (String, String, String) = conn
@@ -38,6 +102,190 @@ pub fn login(pool: &SqlitePool, username: &str, password: &str) -> Result<AuthCo
         username: username.to_string(),
         role: Role::parse(&role),
     })
+}
+
+pub fn change_password(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    old_password: &str,
+    new_password: &str,
+) -> Result<()> {
+    ensure(new_password.chars().count() >= 6, "新密码至少 6 位")?;
+    ensure(old_password != new_password, "新密码不能与原密码相同")?;
+    let conn = pool.get()?;
+    let hash: String = conn.query_row(
+        "SELECT password_hash FROM users WHERE id=?1",
+        [&auth.user_id],
+        |r| r.get(0),
+    )?;
+    ensure(verify_password(&hash, old_password), "原密码错误")?;
+    let new_hash = hash_password(new_password)?;
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "UPDATE users SET password_hash=?2 WHERE id=?1",
+        params![auth.user_id, new_hash],
+    )?;
+    repo::audit(&tx, &auth.user_id, "change_password", "users", &auth.user_id, "")?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn list_users(pool: &SqlitePool, auth: &AuthContext) -> Result<Vec<UserRow>> {
+    auth.require(Permission::ManageUsers)?;
+    let conn = pool.get()?;
+    let mut s = conn.prepare(
+        "SELECT id,username,display_name,role,commission_rate,active,created_at,COALESCE(email,''),COALESCE(phone,''),COALESCE(entry_time,created_at) FROM users ORDER BY created_at, username",
+    )?;
+    let rows = s.query_map([], |r| {
+        Ok(UserRow {
+            id: r.get(0)?,
+            username: r.get(1)?,
+            display_name: r.get(2)?,
+            role: Role::parse(&r.get::<_, String>(3)?),
+            commission_rate: r.get(4)?,
+            active: r.get::<_, i64>(5)? != 0,
+            created_at: r.get(6)?,
+            email: r.get(7)?,
+            phone: r.get(8)?,
+            entry_time: r.get(9)?,
+        })
+    })?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}
+
+pub fn save_user(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    user_id: Option<&str>,
+    draft: &UserDraft,
+) -> Result<()> {
+    auth.require(Permission::ManageUsers)?;
+    ensure(
+        !draft.username.trim().is_empty() && !draft.display_name.trim().is_empty(),
+        "账号与姓名必填"
+    )?;
+    ensure(
+        (0..=10000).contains(&draft.commission_rate),
+        "提成比例需在 0~10000 之间（万分比）"
+    )?;
+    if user_id.is_none() {
+        ensure(draft.password.chars().count() >= 6, "密码至少 6 位")?;
+    } else if !draft.password.is_empty() {
+        ensure(draft.password.chars().count() >= 6, "密码至少 6 位")?;
+    }
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let dup: Option<String> = tx
+        .query_row(
+            "SELECT id FROM users WHERE username=?1 AND id<>COALESCE(?2, '')",
+            params![draft.username.trim(), user_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    ensure(dup.is_none(), "账号已存在")?;
+    if let Some(uid) = user_id {
+        let existing: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT role,active FROM users WHERE id=?1",
+                [uid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (role, active) = existing.ok_or_else(|| AppError::msg("用户不存在"))?;
+        if uid == auth.user_id {
+            ensure(
+                draft.active && draft.role == Role::Admin,
+                "不可停用或降级当前登录管理员"
+            )?;
+        }
+        if role == "admin" && active != 0 && (draft.role != Role::Admin || !draft.active) {
+            let others: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM users WHERE role='admin' AND active=1 AND id<>?1",
+                [uid],
+                |r| r.get(0),
+            )?;
+            ensure(others > 0, "至少保留一个启用的管理员")?;
+        }
+        tx.execute(
+            "UPDATE users SET username=?2,display_name=?3,role=?4,commission_rate=?5,active=?6,email=?7,phone=?8,updated_at=?9 WHERE id=?1",
+            params![
+                uid,
+                draft.username.trim(),
+                draft.display_name.trim(),
+                draft.role.as_str(),
+                draft.commission_rate,
+                if draft.active { 1 } else { 0 },
+                draft.email.trim(),
+                draft.phone.trim(),
+                now_str()
+            ],
+        )?;
+        if !draft.password.is_empty() {
+            let hash = hash_password(&draft.password)?;
+            tx.execute(
+                "UPDATE users SET password_hash=?2 WHERE id=?1",
+                params![uid, hash],
+            )?;
+        }
+        repo::audit(&tx, &auth.user_id, "update_user", "users", uid, &draft.username)?;
+    } else {
+        let id = new_id();
+        let hash = hash_password(&draft.password)?;
+        let now = now_str();
+        tx.execute(
+            "INSERT INTO users(id,username,display_name,password_hash,role,commission_rate,active,created_at,email,phone,entry_time,updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?8,?8)",
+            params![
+                id,
+                draft.username.trim(),
+                draft.display_name.trim(),
+                hash,
+                draft.role.as_str(),
+                draft.commission_rate,
+                if draft.active { 1 } else { 0 },
+                now,
+                draft.email.trim(),
+                draft.phone.trim()
+            ],
+        )?;
+        repo::audit(&tx, &auth.user_id, "create_user", "users", &id, &draft.username)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn load_settings(pool: &SqlitePool) -> Result<StoreSettings> {
+    let conn = pool.get()?;
+    let d = StoreSettings::default();
+    let days = setting_get(&conn, "warranty_days", &d.warranty_days.to_string())
+        .parse::<i64>()
+        .unwrap_or(d.warranty_days)
+        .clamp(1, 3650);
+    Ok(StoreSettings {
+        store_name: setting_get(&conn, "store_name", &d.store_name),
+        warranty_days: days,
+        warranty_terms: setting_get(&conn, "warranty_terms", &d.warranty_terms),
+    })
+}
+
+pub fn save_settings(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    s: &StoreSettings,
+) -> Result<()> {
+    auth.require(Permission::ManageSettings)?;
+    ensure(!s.store_name.trim().is_empty(), "门店名称必填")?;
+    ensure((1..=3650).contains(&s.warranty_days), "保修天数需在 1~3650 之间")?;
+    ensure(!s.warranty_terms.trim().is_empty(), "质保条款不能为空")?;
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    setting_set(&tx, "store_name", s.store_name.trim())?;
+    setting_set(&tx, "warranty_days", &s.warranty_days.to_string())?;
+    setting_set(&tx, "warranty_terms", s.warranty_terms.trim())?;
+    repo::audit(&tx, &auth.user_id, "save_settings", "settings", "global", &s.store_name)?;
+    tx.commit()?;
+    Ok(())
 }
 
 pub fn list_models(pool: &SqlitePool) -> Result<Vec<Model>> {
@@ -59,8 +307,10 @@ pub fn list_parts(pool: &SqlitePool, keyword: &str) -> Result<Vec<PartRow>> {
     let kw = format!("%{}%", keyword.trim());
     let mut stmt = conn.prepare(
         "SELECT p.id,p.sku,p.name,p.category,COALESCE(i.qty,0),COALESCE(i.avg_cost,0),p.sale_price,p.min_qty,
-                COALESCE((SELECT group_concat(m.brand||' '||m.name,' / ') FROM part_compat pc JOIN models m ON m.id=pc.model_id WHERE pc.part_id=p.id),'')
+                COALESCE((SELECT group_concat(m.brand||' '||m.name,' / ') FROM part_compat pc JOIN models m ON m.id=pc.model_id WHERE pc.part_id=p.id),''),
+                COALESCE(ps.specification_name,''),p.cost_price,p.expiry_date,p.initial_stock,COALESCE(p.remarks,''),COALESCE(p.brand,''),COALESCE(p.barcode,'')
          FROM parts p LEFT JOIN inventory i ON i.part_id=p.id
+              LEFT JOIN product_specifications ps ON ps.id=p.specification_id
          WHERE p.active=1 AND (?1='' OR p.sku LIKE ?1 OR p.name LIKE ?1 OR p.barcode LIKE ?1)
          ORDER BY p.name LIMIT 1000",
     )?;
@@ -75,10 +325,86 @@ pub fn list_parts(pool: &SqlitePool, keyword: &str) -> Result<Vec<PartRow>> {
             sale_price: r.get(6)?,
             min_qty: r.get(7)?,
             compat: r.get(8)?,
+            specification: r.get(9)?,
+            cost_price: r.get(10)?,
+            expiry_date: r.get(11)?,
+            initial_stock: r.get(12)?,
+            remarks: r.get(13)?,
+            brand: r.get(14)?,
+            barcode: r.get(15)?,
         })
     })?;
     rows.collect::<std::result::Result<Vec<_>, _>>()
         .map_err(Into::into)
+}
+
+fn dict_lookup_or_insert(
+    tx: &rusqlite::Transaction,
+    table: &str,
+    name_col: &str,
+    prefix: &str,
+    name: &str,
+) -> Result<Option<String>> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let existing: Option<String> = tx
+        .query_row(
+            &format!("SELECT id FROM {table} WHERE {name_col}=?1"),
+            [name],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(id) = existing {
+        return Ok(Some(id));
+    }
+    let id = format!("{prefix}_{}", new_id());
+    tx.execute(
+        &format!("INSERT INTO {table}(id,{name_col}) VALUES(?1,?2)"),
+        params![id, name],
+    )?;
+    Ok(Some(id))
+}
+
+/// 解析适配机型：支持传机型 ID、`品牌 型号` 或 `型号`，未匹配到则自动补建机型档案。
+fn resolve_compat_model(tx: &rusqlite::Transaction, token: &str) -> Result<Option<String>> {
+    let t = token.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    if let Some(id) = tx
+        .query_row("SELECT id FROM models WHERE id=?1", [t], |r| r.get::<_, String>(0))
+        .optional()?
+    {
+        return Ok(Some(id));
+    }
+    if let Some(id) = tx
+        .query_row(
+            "SELECT id FROM models WHERE (brand||' '||name)=?1 COLLATE NOCASE OR name=?1 COLLATE NOCASE ORDER BY (brand||' '||name)=?1 COLLATE NOCASE DESC LIMIT 1",
+            [t],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        return Ok(Some(id));
+    }
+    let (brand, name) = match t.split_once(|c: char| c.is_whitespace()) {
+        Some((b, n)) if !b.trim().is_empty() && !n.trim().is_empty() => {
+            (b.trim().to_string(), n.trim().to_string())
+        }
+        _ => ("其他".to_string(), t.to_string()),
+    };
+    tx.execute(
+        "INSERT OR IGNORE INTO models(id,brand,name) VALUES(?1,?2,?3)",
+        params![format!("m_{}", new_id()), brand, name],
+    )?;
+    let id: String = tx.query_row(
+        "SELECT id FROM models WHERE brand=?1 AND name=?2",
+        params![brand, name],
+        |r| r.get(0),
+    )?;
+    Ok(Some(id))
 }
 
 pub fn save_part(
@@ -88,46 +414,167 @@ pub fn save_part(
     part_id: Option<&str>,
 ) -> Result<()> {
     auth.require(Permission::Inventory)?;
+    ensure(!draft.name.trim().is_empty(), "名称必填")?;
     ensure(
-        !draft.sku.trim().is_empty() && !draft.name.trim().is_empty(),
-        "SKU 与名称必填",
+        draft.sale_price >= 0 && draft.cost_price >= 0,
+        "售价与参考进价不能为负",
     )?;
+    ensure(draft.min_qty >= 0, "低库存阈值不能为负")?;
+    ensure(draft.initial_stock >= 0, "初始库存不能为负")?;
+    let expiry = if draft.expiry_date <= 0 { 90 } else { draft.expiry_date };
     let mut conn = pool.get()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let spec_id = dict_lookup_or_insert(
+        &tx,
+        "product_specifications",
+        "specification_name",
+        "ps",
+        &draft.specification,
+    )?;
     let id = part_id.map(|s| s.to_string()).unwrap_or_else(new_id);
     let created = now_str();
+    let sku = if part_id.is_some() {
+        if draft.sku.trim().is_empty() {
+            let old: Option<String> = tx
+                .query_row("SELECT sku FROM parts WHERE id=?1", [&id], |r| r.get(0))
+                .optional()?;
+            old.unwrap_or_else(|| format!("PT{}", new_id()))
+        } else {
+            draft.sku.trim().to_string()
+        }
+    } else if draft.sku.trim().is_empty() {
+        repo::next_no(&tx, "part")?
+    } else {
+        draft.sku.trim().to_string()
+    };
     if part_id.is_some() {
+        let barcode = draft.barcode.trim();
+        if !barcode.is_empty() {
+            let dup: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM parts WHERE barcode=?1 AND id<>?2",
+                    params![barcode, id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            ensure(dup.is_none(), "条形码已被其他配件使用")?;
+        }
         tx.execute(
-            "UPDATE parts SET sku=?2,name=?3,category=?4,brand=?5,sale_price=?6,min_qty=?7 WHERE id=?1",
-            params![id, draft.sku.trim(), draft.name.trim(), draft.category, draft.brand, draft.sale_price, draft.min_qty],
+            "UPDATE parts SET sku=?2,name=?3,category=?4,brand=?5,sale_price=?6,min_qty=?7,cost_price=?8,specification_id=?9,expiry_date=?10,remarks=?11,updated_at=?12,barcode=?13 WHERE id=?1",
+            params![
+                id,
+                sku,
+                draft.name.trim(),
+                draft.category,
+                draft.brand,
+                draft.sale_price,
+                draft.min_qty,
+                draft.cost_price,
+                spec_id,
+                expiry,
+                draft.remarks.trim(),
+                created,
+                barcode
+            ],
         )?;
     } else {
+        let barcode = draft.barcode.trim();
+        if !barcode.is_empty() {
+            let dup: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM parts WHERE barcode=?1 AND id<>?2",
+                    params![barcode, id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            ensure(dup.is_none(), "条形码已被其他配件使用")?;
+        }
         tx.execute(
-            "INSERT INTO parts(id,sku,name,category,brand,unit,sale_price,min_qty,active,created_at) VALUES(?1,?2,?3,?4,?5,'个',?6,?7,1,?8)",
-            params![id, draft.sku.trim(), draft.name.trim(), draft.category, draft.brand, draft.sale_price, draft.min_qty, created],
+            "INSERT INTO parts(id,sku,name,category,brand,unit,cost_price,sale_price,min_qty,active,specification_id,initial_stock,expiry_date,remarks,created_at,updated_at,barcode)
+             VALUES(?1,?2,?3,?4,?5,'个',?6,?7,?8,1,?9,?10,?11,?12,?13,?13,?14)",
+            params![
+                id,
+                sku,
+                draft.name.trim(),
+                draft.category,
+                draft.brand,
+                draft.cost_price,
+                draft.sale_price,
+                draft.min_qty,
+                spec_id,
+                draft.initial_stock,
+                expiry,
+                draft.remarks.trim(),
+                created,
+                barcode
+            ],
         )?;
         tx.execute(
-            "INSERT INTO inventory(part_id,qty,avg_cost,total_amount,updated_at) VALUES(?1,0,0,0,?2)",
+            "INSERT INTO inventory(part_id,qty,avg_cost,total_amount,updated_at,warehouse_id,store_id,stock_status) VALUES(?1,0,0,0,?2,'wh_central','store_main','alert')",
             params![id, created],
         )?;
+        if draft.initial_stock > 0 {
+            repo::apply_in(
+                &tx,
+                &id,
+                draft.initial_stock,
+                draft.cost_price * 100,
+                MoveType::Opening,
+                "part",
+                &id,
+                "期初库存",
+                &auth.user_id,
+            )?;
+        }
     }
     tx.execute("DELETE FROM part_compat WHERE part_id=?1", [&id])?;
-    for model_id in &draft.compat_models {
-        tx.execute(
-            "INSERT OR IGNORE INTO part_compat(part_id,model_id) VALUES(?1,?2)",
-            params![id, model_id],
-        )?;
+    for token in &draft.compat_models {
+        if let Some(model_id) = resolve_compat_model(&tx, token)? {
+            tx.execute(
+                "INSERT OR IGNORE INTO part_compat(part_id,model_id) VALUES(?1,?2)",
+                params![id, model_id],
+            )?;
+        }
     }
     repo::audit(&tx, &auth.user_id, "save_part", "parts", &id, &draft.name)?;
     tx.commit()?;
     Ok(())
 }
 
+/// 按手机型号名称查找或补建机型档案，供基础资料手机型号带入维修单使用。
+pub fn ensure_model(pool: &SqlitePool, name: &str) -> Result<Model> {
+    let display = name.trim();
+    ensure(!display.is_empty(), "手机型号不能为空")?;
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let id = resolve_compat_model(&tx, display)?
+        .ok_or_else(|| AppError::msg("手机型号不能为空"))?;
+    let model = tx.query_row(
+        "SELECT id, brand, name FROM models WHERE id=?1",
+        [&id],
+        |r| {
+            Ok(Model {
+                id: r.get(0)?,
+                brand: r.get(1)?,
+                name: r.get(2)?,
+            })
+        },
+    )?;
+    tx.commit()?;
+    Ok(model)
+}
+
 pub fn list_customers(pool: &SqlitePool, keyword: &str) -> Result<Vec<CustomerRow>> {
     let conn = pool.get()?;
     let kw = format!("%{}%", keyword.trim());
     let mut stmt = conn.prepare(
-        "SELECT id,name,phone,COALESCE(note,'') FROM customers WHERE ?1='' OR name LIKE ?1 OR phone LIKE ?1 ORDER BY created_at DESC LIMIT 500",
+        "SELECT c.id,c.name,c.phone,COALESCE(c.note,''),COALESCE(cc.category_name,''),COALESCE(cl.level_name,''),
+                COALESCE(c.contact_person,''),COALESCE(c.email,''),COALESCE(c.address,'')
+         FROM customers c
+         LEFT JOIN customer_categories cc ON cc.id=c.customer_type
+         LEFT JOIN customer_levels cl ON cl.id=c.level_id
+         WHERE ?1='' OR c.name LIKE ?1 OR c.phone LIKE ?1
+         ORDER BY c.created_at DESC LIMIT 500",
     )?;
     let rows = stmt.query_map([&kw], |r| {
         Ok(CustomerRow {
@@ -135,6 +582,11 @@ pub fn list_customers(pool: &SqlitePool, keyword: &str) -> Result<Vec<CustomerRo
             name: r.get(1)?,
             phone: r.get(2)?,
             note: r.get(3)?,
+            category: r.get(4)?,
+            level: r.get(5)?,
+            contact_person: r.get(6)?,
+            email: r.get(7)?,
+            address: r.get(8)?,
         })
     })?;
     rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -151,9 +603,12 @@ fn find_or_create_customer(tx: &rusqlite::Transaction, name: &str, phone: &str) 
         return Ok(id);
     }
     let id = new_id();
+    let cat = dict_lookup_or_insert(tx, "customer_categories", "category_name", "cc", "个人客户")?;
+    let lvl = dict_lookup_or_insert(tx, "customer_levels", "level_name", "cl", "普通客户")?;
     tx.execute(
-        "INSERT INTO customers(id,name,phone,note,created_at) VALUES(?1,?2,?3,'',?4)",
-        params![id, name, phone, now_str()],
+        "INSERT INTO customers(id,name,phone,note,customer_type,level_id,contact_person,created_at)
+         VALUES(?1,?2,?3,'',?4,?5,?2,?6)",
+        params![id, name, phone, cat, lvl, now_str()],
     )?;
     Ok(id)
 }
@@ -164,23 +619,188 @@ pub fn create_customer(
     name: &str,
     phone: &str,
 ) -> Result<String> {
+    let draft = CustomerDraft {
+        name: name.to_string(),
+        phone: phone.to_string(),
+        note: String::new(),
+        category: String::new(),
+        level: String::new(),
+        contact_person: String::new(),
+        email: String::new(),
+        address: String::new(),
+    };
+    save_customer(pool, auth, &draft)
+}
+
+pub fn save_customer(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    draft: &CustomerDraft,
+) -> Result<String> {
     auth.require(Permission::RepairCreate)?;
     ensure(
-        !name.trim().is_empty() && !phone.trim().is_empty(),
+        !draft.name.trim().is_empty() && !draft.phone.trim().is_empty(),
         "姓名与手机号必填",
     )?;
     let mut conn = pool.get()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let id = find_or_create_customer(&tx, name.trim(), phone.trim())?;
+    let category = if draft.category.trim().is_empty() {
+        "个人客户"
+    } else {
+        draft.category.trim()
+    };
+    let level = if draft.level.trim().is_empty() {
+        "普通客户"
+    } else {
+        draft.level.trim()
+    };
+    let cat_id = dict_lookup_or_insert(&tx, "customer_categories", "category_name", "cc", category)?;
+    let lvl_id = dict_lookup_or_insert(&tx, "customer_levels", "level_name", "cl", level)?;
+    let contact = if draft.contact_person.trim().is_empty() {
+        draft.name.trim()
+    } else {
+        draft.contact_person.trim()
+    };
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT id FROM customers WHERE phone=?1",
+            [draft.phone.trim()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let id = if let Some(id) = existing {
+        tx.execute(
+            "UPDATE customers SET name=?2,note=?3,customer_type=?4,level_id=?5,contact_person=?6,email=?7,address=?8 WHERE id=?1",
+            params![
+                id,
+                draft.name.trim(),
+                draft.note.trim(),
+                cat_id,
+                lvl_id,
+                contact,
+                draft.email.trim(),
+                draft.address.trim()
+            ],
+        )?;
+        id
+    } else {
+        let id = new_id();
+        tx.execute(
+            "INSERT INTO customers(id,name,phone,note,customer_type,level_id,contact_person,email,address,created_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                id,
+                draft.name.trim(),
+                draft.phone.trim(),
+                draft.note.trim(),
+                cat_id,
+                lvl_id,
+                contact,
+                draft.email.trim(),
+                draft.address.trim(),
+                now_str()
+            ],
+        )?;
+        id
+    };
+    repo::audit(&tx, &auth.user_id, "save_customer", "customers", &id, draft.name.trim())?;
     tx.commit()?;
     Ok(id)
+}
+
+pub fn update_customer(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    id: &str,
+    draft: &CustomerDraft,
+) -> Result<()> {
+    auth.require(Permission::RepairCreate)?;
+    ensure(
+        !draft.name.trim().is_empty() && !draft.phone.trim().is_empty(),
+        "姓名与手机号必填",
+    )?;
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM customers WHERE id=?1)",
+        [id],
+        |r| r.get(0),
+    )?;
+    ensure(exists, "客户不存在")?;
+    let dup: Option<String> = tx
+        .query_row(
+            "SELECT id FROM customers WHERE phone=?1 AND id<>?2",
+            params![draft.phone.trim(), id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    ensure(dup.is_none(), "该手机号已被其他客户使用")?;
+    let category = if draft.category.trim().is_empty() {
+        "个人客户"
+    } else {
+        draft.category.trim()
+    };
+    let level = if draft.level.trim().is_empty() {
+        "普通客户"
+    } else {
+        draft.level.trim()
+    };
+    let cat_id = dict_lookup_or_insert(&tx, "customer_categories", "category_name", "cc", category)?;
+    let lvl_id = dict_lookup_or_insert(&tx, "customer_levels", "level_name", "cl", level)?;
+    let contact = if draft.contact_person.trim().is_empty() {
+        draft.name.trim()
+    } else {
+        draft.contact_person.trim()
+    };
+    tx.execute(
+        "UPDATE customers SET name=?2,phone=?3,note=?4,customer_type=?5,level_id=?6,contact_person=?7,email=?8,address=?9 WHERE id=?1",
+        params![
+            id,
+            draft.name.trim(),
+            draft.phone.trim(),
+            draft.note.trim(),
+            cat_id,
+            lvl_id,
+            contact,
+            draft.email.trim(),
+            draft.address.trim()
+        ],
+    )?;
+    repo::audit(&tx, &auth.user_id, "update_customer", "customers", id, draft.name.trim())?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn delete_customer(pool: &SqlitePool, auth: &AuthContext, id: &str) -> Result<()> {
+    auth.require(Permission::RepairCreate)?;
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let refs: i64 = tx.query_row(
+        "SELECT (SELECT COUNT(*) FROM repair_orders WHERE customer_id=?1)
+              + (SELECT COUNT(*) FROM devices WHERE customer_id=?1)
+              + (SELECT COUNT(*) FROM orders WHERE customer_id=?1)
+              + (SELECT COUNT(*) FROM recycle_orders WHERE customer_id=?1)",
+        [id],
+        |r| r.get(0),
+    )?;
+    ensure(refs == 0, "该客户已有工单、销售单或回收单记录，无法删除")?;
+    let name: String = tx
+        .query_row("SELECT name FROM customers WHERE id=?1", [id], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| AppError::msg("客户不存在"))?;
+    tx.execute("DELETE FROM customers WHERE id=?1", [id])?;
+    repo::audit(&tx, &auth.user_id, "delete_customer", "customers", id, &name)?;
+    tx.commit()?;
+    Ok(())
 }
 
 pub fn create_repair(pool: &SqlitePool, auth: &AuthContext, draft: &RepairDraft) -> Result<String> {
     auth.require(Permission::RepairCreate)?;
     ensure(
-        !draft.customer_name.trim().is_empty() && !draft.fault_desc.trim().is_empty(),
-        "客户与故障描述必填",
+        !draft.customer_name.trim().is_empty()
+            && !draft.phone.trim().is_empty()
+            && !draft.fault_desc.trim().is_empty(),
+        "客户、手机号与故障描述必填",
     )?;
     let mut conn = pool.get()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -193,33 +813,61 @@ pub fn create_repair(pool: &SqlitePool, auth: &AuthContext, draft: &RepairDraft)
         )
         .optional()?;
     let (model_id, brand) = model.ok_or_else(|| AppError::msg("请选择有效机型"))?;
-    let device_id = if draft.imei.trim().is_empty() {
-        None
+    let imei = draft.imei.trim();
+    let device_id = if imei.is_empty() {
+        let id = new_id();
+        tx.execute(
+            "INSERT INTO devices(id,customer_id,brand,model_id,imei) VALUES(?1,?2,?3,?4,NULL)",
+            params![id, customer_id, brand, model_id],
+        )?;
+        id
     } else {
-        let existing: Option<String> = tx
+        let existing: Option<(String, String)> = tx
             .query_row(
-                "SELECT id FROM devices WHERE imei=?1",
-                [draft.imei.trim()],
-                |r| r.get(0),
+                "SELECT id, customer_id FROM devices WHERE imei=?1",
+                [imei],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some(id) = existing {
-            Some(id)
-        } else {
-            let id = new_id();
-            tx.execute(
-                "INSERT INTO devices(id,customer_id,brand,model_id,imei) VALUES(?1,?2,?3,?4,?5)",
-                params![id, customer_id, brand, model_id, draft.imei.trim()],
-            )?;
-            Some(id)
+        match existing {
+            Some((id, owner)) => {
+                ensure(owner == customer_id, "该 IMEI 已登记在其他客户名下")?;
+                id
+            }
+            None => {
+                let id = new_id();
+                tx.execute(
+                    "INSERT INTO devices(id,customer_id,brand,model_id,imei) VALUES(?1,?2,?3,?4,?5)",
+                    params![id, customer_id, brand, model_id, imei],
+                )?;
+                id
+            }
         }
     };
     let id = new_id();
     let no = repo::next_no(&tx, "repair")?;
+    let technician: Option<String> = if auth.role == Role::Technician {
+        Some(auth.user_id.clone())
+    } else {
+        None
+    };
     tx.execute(
-        "INSERT INTO repair_orders(id,order_no,customer_id,device_id,fault_desc,status,technician,created_at,updated_at)
-         VALUES(?1,?2,?3,?4,?5,'pending',?6,?7,?7)",
-        params![id, no, customer_id, device_id, draft.fault_desc.trim(), auth.user_id, now_str()],
+        "INSERT INTO repair_orders(id,order_no,customer_id,device_id,fault_desc,status,technician,serial_number,created_at,updated_at)
+         VALUES(?1,?2,?3,?4,?5,'pending',?6,?7,?8,?8)",
+        params![
+            id,
+            no,
+            customer_id,
+            device_id,
+            draft.fault_desc.trim(),
+            technician,
+            if imei.is_empty() { None } else { Some(imei) },
+            now_str()
+        ],
+    )?;
+    tx.execute(
+        "INSERT INTO repair_logs(id,order_id,from_status,to_status,operator,note,created_at) VALUES(?1,?2,NULL,'pending',?3,'创建工单',?4)",
+        params![new_id(), id, auth.user_id, now_str()],
     )?;
     repo::audit(
         &tx,
@@ -233,10 +881,105 @@ pub fn create_repair(pool: &SqlitePool, auth: &AuthContext, draft: &RepairDraft)
     Ok(id)
 }
 
+pub fn update_fault(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    order_id: &str,
+    fault_desc: &str,
+) -> Result<()> {
+    auth.require(Permission::RepairEdit)?;
+    ensure(!fault_desc.trim().is_empty(), "故障描述不能为空")?;
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let status = repo::load_status(&tx, order_id)?;
+    ensure(
+        !matches!(
+            status,
+            RepairStatus::Done | RepairStatus::Cancelled | RepairStatus::Unrepairable
+        ),
+        "当前状态不可修改故障描述",
+    )?;
+    ensure_own_order(&tx, auth, order_id)?;
+    tx.execute(
+        "UPDATE repair_orders SET fault_desc=?2, updated_at=?3 WHERE id=?1",
+        params![order_id, fault_desc.trim(), now_str()],
+    )?;
+    repo::audit(
+        &tx,
+        &auth.user_id,
+        "update_fault",
+        "repair_orders",
+        order_id,
+        fault_desc.trim(),
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn assign_technician(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    order_id: &str,
+    technician_id: &str,
+) -> Result<()> {
+    auth.require(Permission::RepairEdit)?;
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let status = repo::load_status(&tx, order_id)?;
+    ensure(
+        matches!(
+            status,
+            RepairStatus::Pending
+                | RepairStatus::Inspect
+                | RepairStatus::Quoted
+                | RepairStatus::Repairing
+        ),
+        "当前状态不可分配技师",
+    )?;
+    let active: Option<i64> = tx
+        .query_row(
+            "SELECT active FROM users WHERE id=?1",
+            [technician_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let active = active.ok_or_else(|| AppError::msg("技师账号不存在"))?;
+    ensure(active != 0, "技师账号已停用")?;
+    let current: Option<String> = repo::technician_of(&tx, order_id)?;
+    if auth.role == Role::Technician {
+        ensure(
+            current.as_deref().is_none() || current.as_deref() == Some(auth.user_id.as_str()),
+            "仅可操作自己的工单",
+        )?;
+    }
+    tx.execute(
+        "UPDATE repair_orders SET technician=?2, updated_at=?3 WHERE id=?1",
+        params![order_id, technician_id, now_str()],
+    )?;
+    repo::audit(
+        &tx,
+        &auth.user_id,
+        "assign_technician",
+        "repair_orders",
+        order_id,
+        technician_id,
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 pub fn start_inspect(pool: &SqlitePool, auth: &AuthContext, order_id: &str) -> Result<()> {
     auth.require(Permission::RepairEdit)?;
     let mut conn = pool.get()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure_own_order(&tx, auth, order_id)?;
+    let tech = repo::technician_of(&tx, order_id)?;
+    if tech.is_none() && auth.role != Role::Technician {
+        tx.execute(
+            "UPDATE repair_orders SET technician=?2 WHERE id=?1",
+            params![order_id, auth.user_id],
+        )?;
+    }
     repo::set_status(
         &tx,
         order_id,
@@ -249,6 +992,101 @@ pub fn start_inspect(pool: &SqlitePool, auth: &AuthContext, order_id: &str) -> R
     Ok(())
 }
 
+pub fn mark_unrepairable(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    order_id: &str,
+    reason: &str,
+) -> Result<()> {
+    auth.require(Permission::RepairEdit)?;
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure_own_order(&tx, auth, order_id)?;
+    repo::set_status(
+        &tx,
+        order_id,
+        RepairStatus::Unrepairable,
+        &auth.user_id,
+        if reason.trim().is_empty() { "无法修复" } else { reason.trim() },
+        true,
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn mark_outsourced(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    order_id: &str,
+    note: &str,
+) -> Result<()> {
+    auth.require(Permission::RepairEdit)?;
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure_own_order(&tx, auth, order_id)?;
+    repo::set_status(
+        &tx,
+        order_id,
+        RepairStatus::Outsourced,
+        &auth.user_id,
+        if note.trim().is_empty() { "转寄修" } else { note.trim() },
+        true,
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn resume_repair(pool: &SqlitePool, auth: &AuthContext, order_id: &str) -> Result<()> {
+    auth.require(Permission::RepairEdit)?;
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure_own_order(&tx, auth, order_id)?;
+    repo::set_status(
+        &tx,
+        order_id,
+        RepairStatus::Repairing,
+        &auth.user_id,
+        "寄修返回",
+        true,
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn reopen_repair(pool: &SqlitePool, auth: &AuthContext, order_id: &str) -> Result<()> {
+    auth.require(Permission::RepairEdit)?;
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let status = repo::load_status(&tx, order_id)?;
+    match status {
+        RepairStatus::Ready => {
+            ensure_own_order(&tx, auth, order_id)?;
+            repo::set_status(
+                &tx,
+                order_id,
+                RepairStatus::Repairing,
+                &auth.user_id,
+                "重新打开工单",
+                true,
+            )?;
+        }
+        RepairStatus::Cancelled | RepairStatus::Unrepairable => {
+            ensure(auth.role == Role::Admin, "重新打开已取消/无法修复工单仅管理员可操作")?;
+            repo::set_status(
+                &tx,
+                order_id,
+                RepairStatus::Pending,
+                &auth.user_id,
+                "重新打开工单",
+                true,
+            )?;
+        }
+        _ => return Err(AppError::msg("当前工单状态不可重新打开")),
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub fn set_quote(
     pool: &SqlitePool,
     auth: &AuthContext,
@@ -256,6 +1094,7 @@ pub fn set_quote(
     items: &[QuoteItem],
 ) -> Result<()> {
     auth.require(Permission::Quote)?;
+    ensure(!items.is_empty(), "报价明细不能为空")?;
     let mut conn = pool.get()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let status = repo::load_status(&tx, order_id)?;
@@ -263,6 +1102,11 @@ pub fn set_quote(
         status == RepairStatus::Inspect || status == RepairStatus::Quoted,
         "仅检测中或待报价可修改报价",
     )?;
+    for it in items {
+        ensure(!it.name.trim().is_empty(), "报价项目名称必填")?;
+        ensure(it.qty > 0, "报价数量必须大于 0")?;
+        ensure(it.unit_price >= 0, "报价单价不能为负")?;
+    }
     tx.execute(
         "DELETE FROM repair_quote_items WHERE order_id=?1",
         [order_id],
@@ -272,11 +1116,10 @@ pub fn set_quote(
         let amount = it.qty * it.unit_price;
         total += amount;
         tx.execute(
-            "INSERT INTO repair_quote_items(id,order_id,item_type,name,qty,unit_price,discount) VALUES(?1,?2,?3,?4,?5,?6,0)",
-            params![new_id(), order_id, if it.is_labor { "labor" } else { "part" }, it.name, it.qty, it.unit_price],
+            "INSERT INTO repair_quote_items(id,order_id,item_type,part_id,name,qty,unit_price,discount) VALUES(?1,?2,?3,?4,?5,?6,?7,0)",
+            params![new_id(), order_id, if it.is_labor { "labor" } else { "part" }, it.part_id, it.name.trim(), it.qty, it.unit_price],
         )?;
     }
-    let _ = amount_unused();
     tx.execute(
         "UPDATE repair_orders SET quoted_fee=?2, updated_at=?3 WHERE id=?1",
         params![order_id, total, now_str()],
@@ -303,10 +1146,6 @@ pub fn set_quote(
     Ok(())
 }
 
-fn amount_unused() -> i64 {
-    0
-}
-
 pub fn confirm_quote(pool: &SqlitePool, auth: &AuthContext, order_id: &str) -> Result<()> {
     auth.require(Permission::Quote)?;
     let mut conn = pool.get()?;
@@ -330,6 +1169,7 @@ pub fn consume_parts(
     items: &[ConsumeItem],
 ) -> Result<()> {
     auth.require(Permission::Consume)?;
+    ensure(!items.is_empty(), "领料明细不能为空")?;
     let mut conn = pool.get()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let status = repo::load_status(&tx, order_id)?;
@@ -337,6 +1177,21 @@ pub fn consume_parts(
         matches!(status, RepairStatus::Quoted | RepairStatus::Repairing),
         "当前状态不可领料",
     )?;
+    ensure_own_order(&tx, auth, order_id)?;
+    for it in items {
+        ensure(it.qty > 0, "领料数量必须大于 0")?;
+        if it.charge_type != ChargeType::SelfSupplied {
+            ensure(!it.part_id.trim().is_empty(), "请选择领料配件")?;
+            let active: Option<i64> = tx
+                .query_row(
+                    "SELECT active FROM parts WHERE id=?1",
+                    [&it.part_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            ensure(active == Some(1), "配件不存在或已停用")?;
+        }
+    }
     let mut total = 0i64;
     for it in items {
         let (unit4, cost, move_id) = if it.charge_type == ChargeType::SelfSupplied {
@@ -352,13 +1207,23 @@ pub fn consume_parts(
                 order_id,
                 "领料",
                 &auth.user_id,
-            )?;
+            )
+            .map_err(|e| AppError::msg(format!("{}：{}", it.name, e)))?;
             (avg4, cost, Some(move_id))
+        };
+        let name = if it.name.trim().is_empty() {
+            if it.part_id.is_empty() {
+                "自带件".to_string()
+            } else {
+                repo::part_name(&tx, &it.part_id)?
+            }
+        } else {
+            it.name.trim().to_string()
         };
         tx.execute(
             "INSERT INTO repair_part_usages(id,order_id,part_id,name,qty,unit_cost,cost_amount,charge_type,stock_move_id,note,created_at)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'',?10)",
-            params![new_id(), order_id, if it.charge_type == ChargeType::SelfSupplied { None::<&str> } else { Some(it.part_id.as_str()) }, it.name, it.qty, unit4, cost, it.charge_type.as_str(), move_id, now_str()],
+            params![new_id(), order_id, if it.charge_type == ChargeType::SelfSupplied { None::<&str> } else { Some(it.part_id.as_str()) }, name, it.qty, unit4, cost, it.charge_type.as_str(), move_id, now_str()],
         )?;
         total += cost;
     }
@@ -388,6 +1253,114 @@ pub fn consume_parts(
     Ok(())
 }
 
+/// 修改已领料记录：退回旧领料（剩余未退部分）并按新配件重新出库，原子更新库存与工单成本
+pub fn replace_consumed_part(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    order_id: &str,
+    usage_id: &str,
+    item: &ConsumeItem,
+) -> Result<()> {
+    auth.require(Permission::Consume)?;
+    auth.require(Permission::ReturnParts)?;
+    ensure(item.qty > 0, "领料数量必须大于 0")?;
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let status = repo::load_status(&tx, order_id)?;
+    ensure(
+        matches!(status, RepairStatus::Quoted | RepairStatus::Repairing),
+        "当前状态不可修改领料"
+    )?;
+    ensure_own_order(&tx, auth, order_id)?;
+    if item.charge_type != ChargeType::SelfSupplied {
+        ensure(!item.part_id.trim().is_empty(), "请选择领料配件")?;
+        let active: Option<i64> = tx
+            .query_row(
+                "SELECT active FROM parts WHERE id=?1",
+                [&item.part_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        ensure(active == Some(1), "配件不存在或已停用")?;
+    }
+    let found: Option<(Option<String>, String, i64, i64, Cost4)> = tx
+        .query_row(
+            "SELECT part_id,name,qty,returned_qty,unit_cost FROM repair_part_usages WHERE id=?1 AND order_id=?2",
+            params![usage_id, order_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let (old_part_id, old_name, old_qty, old_returned, old_unit4) =
+        found.ok_or_else(|| AppError::msg("领料记录不存在"))?;
+    let old_remain = old_qty - old_returned;
+    ensure(old_remain > 0, "该领料记录已全部退料，无需修改")?;
+    let mut cost_delta: Cents = 0;
+    if let Some(part_id) = &old_part_id {
+        repo::apply_in(
+            &tx,
+            part_id,
+            old_remain,
+            old_unit4,
+            MoveType::InRepairReturn,
+            "repair",
+            order_id,
+            "修改领料退回旧配件",
+            &auth.user_id,
+        )?;
+        cost_delta -= (old_remain * old_unit4 + 50) / 100;
+    }
+    let (unit4, cost, move_id) = if item.charge_type == ChargeType::SelfSupplied {
+        (0i64, 0i64, None)
+    } else {
+        let (_, avg4, _) = repo::load_inventory(&tx, &item.part_id)?;
+        let (cost, move_id) = repo::apply_out(
+            &tx,
+            &item.part_id,
+            item.qty,
+            MoveType::OutRepair,
+            "repair",
+            order_id,
+            "修改领料",
+            &auth.user_id,
+        )
+        .map_err(|e| AppError::msg(format!("{}：{}", item.name, e)))?;
+        (avg4, cost, Some(move_id))
+    };
+    let name = if item.name.trim().is_empty() {
+        if item.part_id.is_empty() {
+            "自带件".to_string()
+        } else {
+            repo::part_name(&tx, &item.part_id)?
+        }
+    } else {
+        item.name.trim().to_string()
+    };
+    let new_part_id: Option<&str> = if item.charge_type == ChargeType::SelfSupplied {
+        None
+    } else {
+        Some(item.part_id.as_str())
+    };
+    tx.execute(
+        "UPDATE repair_part_usages SET part_id=?2,name=?3,qty=?4,returned_qty=0,unit_cost=?5,cost_amount=?6,charge_type=?7,stock_move_id=?8,note='' WHERE id=?1",
+        params![usage_id, new_part_id, name, item.qty, unit4, cost, item.charge_type.as_str(), move_id],
+    )?;
+    cost_delta += cost;
+    tx.execute(
+        "UPDATE repair_orders SET parts_cost=MAX(0,parts_cost+?2), updated_at=?3 WHERE id=?1",
+        params![order_id, cost_delta, now_str()],
+    )?;
+    repo::audit(
+        &tx,
+        &auth.user_id,
+        "replace_consumed_part",
+        "repair_orders",
+        order_id,
+        &format!("{} ×{} -> {} ×{}", old_name, old_remain, name, item.qty),
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 pub fn return_parts(
     pool: &SqlitePool,
     auth: &AuthContext,
@@ -395,14 +1368,34 @@ pub fn return_parts(
     items: &[ReturnItem],
 ) -> Result<()> {
     auth.require(Permission::ReturnParts)?;
+    ensure(!items.is_empty(), "退料明细不能为空")?;
     let mut conn = pool.get()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure_own_order(&tx, auth, order_id)?;
+    let status = repo::load_status(&tx, order_id)?;
+    ensure(
+        matches!(
+            status,
+            RepairStatus::Quoted
+                | RepairStatus::Repairing
+                | RepairStatus::Ready
+                | RepairStatus::Unrepairable
+                | RepairStatus::Outsourced
+                | RepairStatus::Cancelled
+        ),
+        "当前状态不可退料",
+    )?;
     let mut total = 0i64;
     for it in items {
-        let (part_id, name, qty, returned, unit_cost): (Option<String>, String, i64, i64, Cost4) = tx.query_row(
-            "SELECT part_id,name,qty,returned_qty,unit_cost FROM repair_part_usages WHERE id=?1 AND order_id=?2",
-            params![it.usage_id, order_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )?;
+        let found: Option<(Option<String>, String, i64, i64, Cost4)> = tx
+            .query_row(
+                "SELECT part_id,name,qty,returned_qty,unit_cost FROM repair_part_usages WHERE id=?1 AND order_id=?2",
+                params![it.usage_id, order_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let (part_id, name, qty, returned, unit_cost) =
+            found.ok_or_else(|| AppError::msg("领料记录不存在"))?;
         let part_id = part_id.ok_or_else(|| AppError::msg("自带件无需退料"))?;
         let remain = qty - returned;
         ensure(it.qty > 0 && it.qty <= remain, "退料数量超限")?;
@@ -426,6 +1419,14 @@ pub fn return_parts(
         "UPDATE repair_orders SET parts_cost=MAX(0,parts_cost-?2), updated_at=?3 WHERE id=?1",
         params![order_id, total, now_str()],
     )?;
+    repo::audit(
+        &tx,
+        &auth.user_id,
+        "return_parts",
+        "repair_orders",
+        order_id,
+        &format!("退料成本 {} 分", total),
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -437,8 +1438,70 @@ pub fn finish_repair(
     final_fee: Cents,
 ) -> Result<()> {
     auth.require(Permission::RepairEdit)?;
+    ensure(final_fee >= 0, "应收金额不能为负")?;
     let mut conn = pool.get()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure_own_order(&tx, auth, order_id)?;
+    let status = repo::load_status(&tx, order_id)?;
+    ensure(
+        status == RepairStatus::Repairing,
+        "仅维修中的工单可完工",
+    )?;
+    // 报价中关联了库存配件的项目，完工时自动出库并登记领料成本
+    let mut quoted_parts: Vec<(String, i64)> = Vec::new();
+    {
+        let mut s = tx.prepare(
+            "SELECT qi.part_id, SUM(qi.qty)
+             FROM repair_quote_items qi
+             JOIN parts p ON p.id=qi.part_id AND p.active=1
+             WHERE qi.order_id=?1 AND qi.part_id IS NOT NULL AND qi.item_type!='labor'
+             GROUP BY qi.part_id",
+        )?;
+        for row in s.query_map([order_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })? {
+            quoted_parts.push(row?);
+        }
+    }
+    let mut auto_cost = 0i64;
+    for (part_id, qty) in quoted_parts {
+        if qty <= 0 {
+            continue;
+        }
+        let pname = repo::part_name(&tx, &part_id)?;
+        let already: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM repair_part_usages WHERE order_id=?1 AND (part_id=?2 OR (charge_type='self_supplied' AND name=?3)))",
+            params![order_id, part_id, pname],
+            |r| r.get(0),
+        )?;
+        if already {
+            continue;
+        }
+        let (_, avg4, _) = repo::load_inventory(&tx, &part_id)?;
+        let (cost, move_id) = repo::apply_out(
+            &tx,
+            &part_id,
+            qty,
+            MoveType::OutRepair,
+            "repair",
+            order_id,
+            "完工自动出库",
+            &auth.user_id,
+        )
+        .map_err(|e| AppError::msg(format!("{}：{}", pname, e)))?;
+        tx.execute(
+            "INSERT INTO repair_part_usages(id,order_id,part_id,name,qty,unit_cost,cost_amount,charge_type,stock_move_id,note,created_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,'normal',?8,'完工自动出库',?9)",
+            params![new_id(), order_id, part_id, pname, qty, avg4, cost, move_id, now_str()],
+        )?;
+        auto_cost += cost;
+    }
+    if auto_cost > 0 {
+        tx.execute(
+            "UPDATE repair_orders SET parts_cost=parts_cost+?2, updated_at=?3 WHERE id=?1",
+            params![order_id, auto_cost, now_str()],
+        )?;
+    }
     tx.execute(
         "UPDATE repair_orders SET final_fee=?2, finished_at=?3, updated_at=?3 WHERE id=?1",
         params![order_id, final_fee, now_str()],
@@ -450,6 +1513,14 @@ pub fn finish_repair(
         &auth.user_id,
         "完工待取机",
         true,
+    )?;
+    repo::audit(
+        &tx,
+        &auth.user_id,
+        "finish_repair",
+        "repair_orders",
+        order_id,
+        &format!("应收 {} 分", final_fee),
     )?;
     tx.commit()?;
     Ok(())
@@ -472,10 +1543,15 @@ fn ensure_warranty(tx: &rusqlite::Transaction, order_id: &str) -> Result<()> {
         )
         .optional()?
         .flatten();
+    let days = setting_get(tx, "warranty_days", "90")
+        .parse::<i64>()
+        .unwrap_or(90)
+        .clamp(1, 3650);
+    let terms = setting_get(tx, "warranty_terms", &format!("保修 {days} 天"));
     let start = chrono::Local::now();
     tx.execute(
-        "INSERT INTO warranties(id,order_id,device_id,start_at,end_at,terms) VALUES(?1,?2,?3,?4,?5,'保修 90 天')",
-        params![new_id(), order_id, device_id, start.to_rfc3339(), (start + chrono::Duration::days(90)).to_rfc3339()],
+        "INSERT INTO warranties(id,order_id,device_id,start_at,end_at,terms) VALUES(?1,?2,?3,?4,?5,?6)",
+        params![new_id(), order_id, device_id, start.to_rfc3339(), (start + chrono::Duration::days(days)).to_rfc3339(), terms],
     )?;
     Ok(())
 }
@@ -488,9 +1564,20 @@ pub fn add_deposit(
     method: PaymentMethod,
 ) -> Result<()> {
     auth.require(Permission::Collect)?;
-    ensure(amount >= 0, "金额不能为负")?;
+    ensure(amount > 0, "定金金额必须大于 0")?;
     let mut conn = pool.get()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let status = repo::load_status(&tx, order_id)?;
+    ensure(
+        !matches!(
+            status,
+            RepairStatus::Done
+                | RepairStatus::Cancelled
+                | RepairStatus::Unrepairable
+                | RepairStatus::Outsourced
+        ),
+        "当前工单状态不可收定金",
+    )?;
     add_payment(
         &tx,
         "repair",
@@ -505,6 +1592,14 @@ pub fn add_deposit(
         "UPDATE repair_orders SET deposit=deposit+?2, updated_at=?3 WHERE id=?1",
         params![order_id, amount, now_str()],
     )?;
+    repo::audit(
+        &tx,
+        &auth.user_id,
+        "add_deposit",
+        "repair_orders",
+        order_id,
+        &format!("定金 {} 分", amount),
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -517,9 +1612,23 @@ pub fn pay_repair(
     method: PaymentMethod,
 ) -> Result<()> {
     auth.require(Permission::Collect)?;
-    ensure(amount >= 0, "金额不能为负")?;
+    ensure(amount > 0, "收款金额必须大于 0")?;
     let mut conn = pool.get()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let status = repo::load_status(&tx, order_id)?;
+    ensure(
+        status == RepairStatus::Ready,
+        "仅待取机工单可收尾款，请先完成维修",
+    )?;
+    let final_fee: Cents = tx.query_row(
+        "SELECT final_fee FROM repair_orders WHERE id=?1",
+        [order_id],
+        |r| r.get(0),
+    )?;
+    let paid_before = repair_net_paid(&tx, order_id)?;
+    let due = (final_fee - paid_before).max(0);
+    ensure(due > 0, "该工单已收清款项")?;
+    ensure(amount <= due, "收款金额超过应收余额")?;
     add_payment(
         &tx,
         "repair",
@@ -530,28 +1639,62 @@ pub fn pay_repair(
         &auth.user_id,
         "尾款",
     )?;
-    let (final_fee, paid): (Cents, Cents) = tx.query_row(
-        "SELECT final_fee, COALESCE((SELECT SUM(amount) FROM payments WHERE ref_type='repair' AND ref_id=?1 AND kind IN ('deposit','payment')),0)
-                - COALESCE((SELECT SUM(amount) FROM payments WHERE ref_type='repair' AND ref_id=?1 AND kind='refund'),0)
-         FROM repair_orders WHERE id=?1",
-        [order_id], |r| Ok((r.get(0)?, r.get(1)?)),
+    let paid = paid_before + amount;
+    tx.execute(
+        "UPDATE repair_orders SET updated_at=?2 WHERE id=?1",
+        params![order_id, now_str()],
     )?;
+    repo::audit(
+        &tx,
+        &auth.user_id,
+        "pay_repair",
+        "repair_orders",
+        order_id,
+        &format!("收款 {} 分，累计 {} 分", amount, paid),
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// 确认取机（领走）：收清尾款后将待取机工单结单，记录取机时间并生成质保
+pub fn pickup_repair(pool: &SqlitePool, auth: &AuthContext, order_id: &str) -> Result<()> {
+    auth.require(Permission::Collect)?;
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let status = repo::load_status(&tx, order_id)?;
-    if paid >= final_fee && status == RepairStatus::Ready {
-        tx.execute(
-            "UPDATE repair_orders SET paid_at=?2, updated_at=?2 WHERE id=?1",
-            params![order_id, now_str()],
-        )?;
-        repo::set_status(
-            &tx,
-            order_id,
-            RepairStatus::Done,
-            &auth.user_id,
-            "收款完成",
-            true,
-        )?;
-        ensure_warranty(&tx, order_id)?;
-    }
+    ensure(status == RepairStatus::Ready, "仅待取机工单可确认取机")?;
+    let final_fee: Cents = tx.query_row(
+        "SELECT final_fee FROM repair_orders WHERE id=?1",
+        [order_id],
+        |r| r.get(0),
+    )?;
+    let paid = repair_net_paid(&tx, order_id)?;
+    ensure(
+        paid >= final_fee,
+        "尚有未收尾款，请先收清后再确认取机",
+    )?;
+    let now = now_str();
+    tx.execute(
+        "UPDATE repair_orders SET paid_at=COALESCE(paid_at, ?2), updated_at=?2 WHERE id=?1",
+        params![order_id, now],
+    )?;
+    repo::set_status(
+        &tx,
+        order_id,
+        RepairStatus::Done,
+        &auth.user_id,
+        "确认取机",
+        true,
+    )?;
+    ensure_warranty(&tx, order_id)?;
+    repo::audit(
+        &tx,
+        &auth.user_id,
+        "pickup_repair",
+        "repair_orders",
+        order_id,
+        "确认取机",
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -564,21 +1707,16 @@ pub fn refund_repair(
     method: PaymentMethod,
 ) -> Result<()> {
     auth.require(Permission::Collect)?;
-    let status = {
-        let c = pool.get()?;
-        let s: String = c.query_row(
-            "SELECT status FROM repair_orders WHERE id=?1",
-            [order_id],
-            |r| r.get(0),
-        )?;
-        RepairStatus::parse(&s)
-    };
-    if status == RepairStatus::Done {
-        ensure(auth.role == Role::Admin, "已完成工单退款仅管理员可操作")?;
-    }
     ensure(amount > 0, "退款金额必须大于 0")?;
     let mut conn = pool.get()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let status = repo::load_status(&tx, order_id)?;
+    if status == RepairStatus::Done {
+        ensure(auth.role == Role::Admin, "已完成工单退款仅管理员可操作")?;
+    }
+    let net_paid = repair_net_paid(&tx, order_id)?;
+    ensure(net_paid > 0, "该工单尚未收款，无法退款")?;
+    ensure(amount <= net_paid, "退款金额超过已收净额")?;
     add_payment(
         &tx,
         "repair",
@@ -595,7 +1733,7 @@ pub fn refund_repair(
         "refund_repair",
         "repair_orders",
         order_id,
-        &format!("{} 分", amount),
+        &format!("退款 {} 分，退款前净收 {} 分", amount, net_paid),
     )?;
     tx.commit()?;
     Ok(())
@@ -610,25 +1748,31 @@ pub fn cancel_repair(
     auth.require(Permission::RepairEdit)?;
     let mut conn = pool.get()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure_own_order(&tx, auth, order_id)?;
     let unreturned: i64 = tx.query_row(
         "SELECT COUNT(*) FROM repair_part_usages WHERE order_id=?1 AND qty>returned_qty",
         [order_id],
         |r| r.get(0),
     )?;
     ensure(unreturned == 0, "请先退料后再取消工单")?;
-    let (paid, refunded): (Cents, Cents) = tx.query_row(
-        "SELECT COALESCE((SELECT SUM(amount) FROM payments WHERE ref_type='repair' AND ref_id=?1 AND kind IN ('deposit','payment')),0),
-                COALESCE((SELECT SUM(amount) FROM payments WHERE ref_type='repair' AND ref_id=?1 AND kind='refund'),0)",
-        [order_id], |r| Ok((r.get(0)?, r.get(1)?)),
+    let credit: Cents = tx.query_row(
+        "SELECT COALESCE(SUM(amount),0) FROM payments WHERE ref_type='repair' AND ref_id=?1 AND kind IN ('deposit','payment')",
+        [order_id],
+        |r| r.get(0),
     )?;
-    if paid > refunded {
+    let refunded: Cents = tx.query_row(
+        "SELECT COALESCE(SUM(amount),0) FROM payments WHERE ref_type='repair' AND ref_id=?1 AND kind='refund'",
+        [order_id],
+        |r| r.get(0),
+    )?;
+    if credit > refunded {
         add_payment(
             &tx,
             "repair",
             order_id,
             "refund",
             PaymentMethod::Cash,
-            paid - refunded,
+            credit - refunded,
             &auth.user_id,
             "取消退款",
         )?;
@@ -638,7 +1782,7 @@ pub fn cancel_repair(
         order_id,
         RepairStatus::Cancelled,
         &auth.user_id,
-        reason,
+        if reason.trim().is_empty() { "取消工单" } else { reason.trim() },
         true,
     )?;
     tx.commit()?;
@@ -663,7 +1807,7 @@ pub fn list_repairs(
                LEFT JOIN users u ON u.id=r.technician
                WHERE (?1='' OR r.order_no LIKE ?1 OR c.phone LIKE ?1 OR c.name LIKE ?1 OR d.imei LIKE ?1)
                  AND (?2='' OR r.status=?2)
-                 AND (?3 OR r.technician=?4)
+                 AND (?3 = 0 OR r.technician=?4)
                ORDER BY r.created_at DESC LIMIT 1000";
     let mut stmt = conn.prepare(sql)?;
     let own_only = auth.role == Role::Technician;
@@ -691,31 +1835,91 @@ pub fn repair_detail(
 ) -> Result<RepairDetail> {
     auth.require(Permission::RepairCreate)?;
     let conn = pool.get()?;
-    let (order_no, customer, device, status, fault, quoted, final_fee, parts_cost, deposit): (String,String,String,String,String,Cents,Cents,Cents,Cents) = conn.query_row(
-        "SELECT r.order_no,COALESCE(c.name,''),COALESCE(m.brand||' '||m.name,''),r.status,r.fault_desc,r.quoted_fee,r.final_fee,r.parts_cost,r.deposit
-         FROM repair_orders r LEFT JOIN customers c ON c.id=r.customer_id LEFT JOIN devices d ON d.id=r.device_id LEFT JOIN models m ON m.id=d.model_id WHERE r.id=?1",
-        [order_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?)))?;
+    let row = conn
+        .query_row(
+            "SELECT r.order_no,COALESCE(c.name,''),COALESCE(m.brand||' '||m.name,''),r.status,r.fault_desc,r.quoted_fee,r.final_fee,r.parts_cost,r.deposit,r.technician
+             FROM repair_orders r LEFT JOIN customers c ON c.id=r.customer_id LEFT JOIN devices d ON d.id=r.device_id LEFT JOIN models m ON m.id=d.model_id WHERE r.id=?1",
+            [order_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Cents>(5)?,
+                    r.get::<_, Cents>(6)?,
+                    r.get::<_, Cents>(7)?,
+                    r.get::<_, Cents>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| AppError::msg("工单不存在"))?;
+    let (order_no, customer, device, status, fault, quoted, final_fee, parts_cost, deposit, technician) = row;
+    if auth.role == Role::Technician && technician.as_deref() != Some(auth.user_id.as_str()) {
+        return Err(AppError::forbidden("仅可查看自己的工单"));
+    }
+    let paid: Cents = conn.query_row(
+        "SELECT COALESCE((SELECT SUM(amount) FROM payments WHERE ref_type='repair' AND ref_id=?1 AND kind IN ('deposit','payment')),0)
+                - COALESCE((SELECT SUM(amount) FROM payments WHERE ref_type='repair' AND ref_id=?1 AND kind='refund'),0)",
+        [order_id],
+        |r| r.get(0),
+    )?;
+    let payments = load_payments(&conn, "repair", order_id)?;
+    let warranty_end: Option<String> = conn
+        .query_row(
+            "SELECT end_at FROM warranties WHERE order_id=?1",
+            [order_id],
+            |r| r.get(0),
+        )
+        .optional()?;
     let mut quote = Vec::new();
     {
         let mut s = conn.prepare(
-            "SELECT name,qty,unit_price FROM repair_quote_items WHERE order_id=?1 ORDER BY id",
+            "SELECT name,qty,unit_price,part_id,item_type FROM repair_quote_items WHERE order_id=?1 ORDER BY id",
         )?;
-        for row in s.query_map([order_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? {
+        for row in s.query_map([order_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Cents>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)? == "labor",
+            ))
+        })? {
             quote.push(row?);
         }
     }
     let mut usages = Vec::new();
+    let mut usage_ids = Vec::new();
+    let mut usage_details = Vec::new();
     {
-        let mut s=conn.prepare("SELECT name,qty,cost_amount,charge_type FROM repair_part_usages WHERE order_id=?1 ORDER BY created_at")?;
+        let mut s=conn.prepare("SELECT id,part_id,name,qty,returned_qty,cost_amount,charge_type FROM repair_part_usages WHERE order_id=?1 ORDER BY created_at")?;
         for row in s.query_map([order_id], |r| {
             Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                ChargeType::parse(&r.get::<_, String>(3)?),
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, Cents>(5)?,
+                ChargeType::parse(&r.get::<_, String>(6)?),
             ))
         })? {
-            usages.push(row?);
+            let (uid, part_id, name, qty, returned_qty, cost, ct) = row?;
+            usage_ids.push(uid.clone());
+            usages.push((name.clone(), qty, cost, ct));
+            usage_details.push(PartUsageRow {
+                id: uid,
+                part_id,
+                name,
+                qty,
+                returned_qty,
+                cost,
+                charge_type: ct,
+            });
         }
     }
     let mut logs = Vec::new();
@@ -736,10 +1940,138 @@ pub fn repair_detail(
         final_fee,
         parts_cost,
         deposit,
+        paid,
         quote,
         usages,
+        usage_ids,
+        usage_details,
+        payments,
+        warranty_end,
         logs,
     })
+}
+
+pub fn list_suppliers(pool: &SqlitePool) -> Result<Vec<SupplierRow>> {
+    let conn = pool.get()?;
+    let mut s = conn.prepare(
+        "SELECT s.id,s.name,COALESCE(s.phone,''),COALESCE(s.contact_person,''),COALESCE(sc.category_name,''),COALESCE(s.address,''),COALESCE(s.note,'')
+         FROM suppliers s LEFT JOIN supplier_categories sc ON sc.id=s.category_id
+         ORDER BY s.name LIMIT 500",
+    )?;
+    let rows = s.query_map([], |r| {
+        Ok(SupplierRow {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            phone: r.get(2)?,
+            contact_person: r.get(3)?,
+            category: r.get(4)?,
+            address: r.get(5)?,
+            note: r.get(6)?,
+        })
+    })?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}
+
+pub fn save_supplier(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    draft: &SupplierDraft,
+    supplier_id: Option<&str>,
+) -> Result<String> {
+    auth.require(Permission::Purchase)?;
+    let name = draft.name.trim();
+    ensure(!name.is_empty(), "供应商名称必填")?;
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let dup: Option<String> = match supplier_id {
+        Some(id) => tx
+            .query_row(
+                "SELECT id FROM suppliers WHERE name=?1 AND id<>?2",
+                params![name, id],
+                |r| r.get(0),
+            )
+            .optional()?,
+        None => tx
+            .query_row("SELECT id FROM suppliers WHERE name=?1", [name], |r| r.get(0))
+            .optional()?,
+    };
+    ensure(dup.is_none(), "供应商名称已存在")?;
+    let category = if draft.category.trim().is_empty() {
+        "其他"
+    } else {
+        draft.category.trim()
+    };
+    let cat_id = dict_lookup_or_insert(&tx, "supplier_categories", "category_name", "sc", category)?;
+    let id = match supplier_id {
+        Some(id) => {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM suppliers WHERE id=?1)",
+                [id],
+                |r| r.get(0),
+            )?;
+            ensure(exists, "供应商不存在")?;
+            tx.execute(
+                "UPDATE suppliers SET name=?2,phone=?3,category_id=?4,contact_person=?5,address=?6,note=?7 WHERE id=?1",
+                params![
+                    id,
+                    name,
+                    draft.phone.trim(),
+                    cat_id,
+                    draft.contact_person.trim(),
+                    draft.address.trim(),
+                    draft.note.trim()
+                ],
+            )?;
+            id.to_string()
+        }
+        None => {
+            let new_id_ = new_id();
+            tx.execute(
+                "INSERT INTO suppliers(id,name,phone,category_id,contact_person,address,note,created_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    new_id_,
+                    name,
+                    draft.phone.trim(),
+                    cat_id,
+                    draft.contact_person.trim(),
+                    draft.address.trim(),
+                    draft.note.trim(),
+                    now_str()
+                ],
+            )?;
+            new_id_
+        }
+    };
+    repo::audit(&tx, &auth.user_id, "save_supplier", "suppliers", &id, name)?;
+    tx.commit()?;
+    Ok(id)
+}
+
+pub fn delete_supplier(pool: &SqlitePool, auth: &AuthContext, id: &str) -> Result<()> {
+    auth.require(Permission::Purchase)?;
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let orders: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM purchase_orders WHERE supplier_id=?1",
+        [id],
+        |r| r.get(0),
+    )?;
+    let returns: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM purchase_returns WHERE supplier_id=?1",
+        [id],
+        |r| r.get(0),
+    )?;
+    ensure(orders == 0 && returns == 0, "该供应商已被采购单引用，无法删除")?;
+    let name: String = tx
+        .query_row("SELECT name FROM suppliers WHERE id=?1", [id], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| AppError::msg("供应商不存在"))?;
+    tx.execute("DELETE FROM suppliers WHERE id=?1", [id])?;
+    repo::audit(&tx, &auth.user_id, "delete_supplier", "suppliers", id, &name)?;
+    tx.commit()?;
+    Ok(())
 }
 
 pub fn list_purchases(pool: &SqlitePool, auth: &AuthContext) -> Result<Vec<PurchaseRow>> {
@@ -767,8 +2099,21 @@ pub fn create_purchase(
     lines: &[ReceiveLine],
 ) -> Result<String> {
     auth.require(Permission::Purchase)?;
+    ensure(!lines.is_empty(), "采购明细不能为空")?;
+    let mut seen = std::collections::HashSet::new();
+    for l in lines {
+        ensure(l.qty > 0, "采购数量必须大于 0")?;
+        ensure(l.unit_cost >= 0, "采购单价不能为负")?;
+        ensure(seen.insert(l.part_id.clone()), "采购明细中配件重复")?;
+    }
     let mut conn = pool.get()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for l in lines {
+        let active: Option<i64> = tx
+            .query_row("SELECT active FROM parts WHERE id=?1", [&l.part_id], |r| r.get(0))
+            .optional()?;
+        ensure(active == Some(1), "采购配件不存在或已停用")?;
+    }
     let supplier_id = if supplier.trim().is_empty() {
         None
     } else {
@@ -784,20 +2129,99 @@ pub fn create_purchase(
         } else {
             let id = new_id();
             tx.execute(
-                "INSERT INTO suppliers(id,name) VALUES(?1,?2)",
-                params![id, supplier.trim()],
+                "INSERT INTO suppliers(id,name,category_id,created_at) VALUES(?1,?2,'sc_other',?3)",
+                params![id, supplier.trim(), now_str()],
             )?;
             Some(id)
         }
     };
     let id = new_id();
     let no = repo::next_no(&tx, "purchase")?;
-    tx.execute("INSERT INTO purchase_orders(id,order_no,supplier_id,status,created_at) VALUES(?1,?2,?3,'draft',?4)",params![id,no,supplier_id,now_str()])?;
+    tx.execute(
+        "INSERT INTO purchase_orders(id,order_no,supplier_id,status,created_at,purchaser_id,payment_method_id,warehouse_id,store_id,payment_status,current_debt,total_debt)
+         VALUES(?1,?2,?3,'draft',?4,?5,'cash','wh_central','store_main','unpaid',0,0)",
+        params![id, no, supplier_id, now_str(), auth.user_id],
+    )?;
     for l in lines {
         tx.execute("INSERT INTO purchase_items(id,order_id,part_id,qty,received_qty,unit_cost) VALUES(?1,?2,?3,?4,0,?5)",params![new_id(),id,l.part_id,l.qty,l.unit_cost])?;
     }
+    repo::audit(
+        &tx,
+        &auth.user_id,
+        "create_purchase",
+        "purchase_orders",
+        &id,
+        &format!("{} 项明细", lines.len()),
+    )?;
     tx.commit()?;
     Ok(id)
+}
+
+pub fn purchase_detail(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    po_id: &str,
+) -> Result<PurchaseDetail> {
+    auth.require(Permission::Purchase)?;
+    let conn = pool.get()?;
+    let head = conn
+        .query_row(
+            "SELECT p.id,p.order_no,COALESCE(s.name,''),p.status,p.total,p.paid,COALESCE(p.note,''),p.created_at,COALESCE(p.received_at,'')
+             FROM purchase_orders p LEFT JOIN suppliers s ON s.id=p.supplier_id WHERE p.id=?1",
+            [po_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Cents>(4)?,
+                    r.get::<_, Cents>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| AppError::msg("采购单不存在"))?;
+    let mut items = Vec::new();
+    {
+        let mut s = conn.prepare(
+            "SELECT pi.id,pi.part_id,COALESCE(pt.sku,''),COALESCE(pt.name,''),pi.qty,pi.received_qty,
+                    COALESCE((SELECT SUM(pri.qty) FROM purchase_return_items pri JOIN purchase_returns pr ON pr.id=pri.return_id WHERE pr.order_id=pi.order_id AND pri.part_id=pi.part_id),0),
+                    pi.unit_cost
+             FROM purchase_items pi LEFT JOIN parts pt ON pt.id=pi.part_id
+             WHERE pi.order_id=?1 ORDER BY pi.rowid",
+        )?;
+        for row in s.query_map([po_id], |r| {
+            Ok(PurchaseItemRow {
+                id: r.get(0)?,
+                part_id: r.get(1)?,
+                sku: r.get(2)?,
+                name: r.get(3)?,
+                qty: r.get(4)?,
+                received_qty: r.get(5)?,
+                returned_qty: r.get(6)?,
+                unit_cost: r.get(7)?,
+            })
+        })? {
+            items.push(row?);
+        }
+    }
+    let (id, order_no, supplier, status, total, paid, note, created_at, received_at) = head;
+    Ok(PurchaseDetail {
+        id,
+        order_no,
+        supplier,
+        status,
+        total,
+        paid,
+        note,
+        created_at,
+        received_at,
+        items,
+    })
 }
 
 pub fn receive_purchase(
@@ -807,21 +2231,38 @@ pub fn receive_purchase(
     lines: &[ReceiveLine],
 ) -> Result<()> {
     auth.require(Permission::Purchase)?;
+    ensure(!lines.is_empty(), "入库明细不能为空")?;
     let mut conn = pool.get()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let exists: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM purchase_orders WHERE id=?1)",
-        [po_id],
-        |r| r.get(0),
+    let status: Option<String> = tx
+        .query_row(
+            "SELECT status FROM purchase_orders WHERE id=?1",
+            [po_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let status = status.ok_or_else(|| AppError::msg("采购单不存在"))?;
+    ensure(
+        matches!(status.as_str(), "draft" | "partial"),
+        "当前采购单状态不可入库"
     )?;
-    ensure(exists, "采购单不存在")?;
+    let mut seen = std::collections::HashSet::new();
+    for l in lines {
+        ensure(l.qty > 0, "入库数量必须大于 0")?;
+        ensure(l.unit_cost >= 0, "采购单价不能为负")?;
+        ensure(seen.insert(l.part_id.clone()), "入库明细中配件重复")?;
+    }
     let mut total_add = 0i64;
     for l in lines {
-        let (item_id, ordered, received): (String, i64, i64) = tx.query_row(
-            "SELECT id,qty,received_qty FROM purchase_items WHERE order_id=?1 AND part_id=?2",
-            params![po_id, l.part_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
+        let item: Option<(String, i64, i64, Cents)> = tx
+            .query_row(
+                "SELECT id,qty,received_qty,unit_cost FROM purchase_items WHERE order_id=?1 AND part_id=?2",
+                params![po_id, l.part_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let (item_id, ordered, received, _ordered_cost) =
+            item.ok_or_else(|| AppError::msg("采购明细中不存在该配件"))?;
         ensure(received + l.qty <= ordered, "到货数量超过采购数量")?;
         let cost4 = l.unit_cost * 100;
         repo::apply_in(
@@ -841,7 +2282,7 @@ pub fn receive_purchase(
         )?;
         total_add += l.qty * l.unit_cost;
     }
-    tx.execute("UPDATE purchase_orders SET total=total+?2, received_at=?3, status=CASE WHEN (SELECT COUNT(*) FROM purchase_items WHERE order_id=?1 AND received_qty<qty)=0 THEN 'received' ELSE 'partial' END WHERE id=?1",params![po_id,total_add,now_str()])?;
+    tx.execute("UPDATE purchase_orders SET total=total+?2, received_at=?3, status=CASE WHEN (SELECT COUNT(*) FROM purchase_items WHERE order_id=?1 AND received_qty<qty)=0 THEN 'received' ELSE 'partial' END, current_debt=CASE WHEN paid < total+?2 THEN total+?2-paid ELSE 0 END, total_debt=CASE WHEN paid < total+?2 THEN total+?2-paid ELSE 0 END, payment_status=CASE WHEN paid<=0 AND total+?2>0 THEN 'unpaid' WHEN paid>=total+?2 THEN 'paid' ELSE 'partial' END WHERE id=?1",params![po_id,total_add,now_str()])?;
     repo::audit(
         &tx,
         &auth.user_id,
@@ -861,14 +2302,34 @@ pub fn return_purchase(
     lines: &[ReceiveLine],
 ) -> Result<()> {
     auth.require(Permission::Purchase)?;
+    ensure(!lines.is_empty(), "退货明细不能为空")?;
     let mut conn = pool.get()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let po_exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM purchase_orders WHERE id=?1)",
+        [po_id],
+        |r| r.get(0),
+    )?;
+    ensure(po_exists, "采购单不存在")?;
+    let mut seen = std::collections::HashSet::new();
+    for l in lines {
+        ensure(l.qty > 0, "退货数量必须大于 0")?;
+        ensure(seen.insert(l.part_id.clone()), "退货明细中配件重复")?;
+    }
     let no = repo::next_no(&tx, "purchase_return")?;
     let ret_id = new_id();
     let mut total = 0i64;
     tx.execute("INSERT INTO purchase_returns(id,return_no,order_id,total,operator,created_at) VALUES(?1,?2,?3,0,?4,?5)",params![ret_id,no,po_id,auth.user_id,now_str()])?;
     for l in lines {
-        let (received, returned, unit_cost): (i64,i64,Cents)=tx.query_row("SELECT received_qty,COALESCE((SELECT SUM(qty) FROM purchase_return_items pri JOIN purchase_returns pr ON pr.id=pri.return_id WHERE pr.order_id=?1 AND pri.part_id=?2),0),unit_cost FROM purchase_items WHERE order_id=?1 AND part_id=?2",params![po_id,l.part_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        let item: Option<(String, i64, i64, Cents)> = tx
+            .query_row(
+                "SELECT id,received_qty,COALESCE((SELECT SUM(qty) FROM purchase_return_items pri JOIN purchase_returns pr ON pr.id=pri.return_id WHERE pr.order_id=?1 AND pri.part_id=?2),0),unit_cost FROM purchase_items WHERE order_id=?1 AND part_id=?2",
+                params![po_id, l.part_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let (_item_id, received, returned, unit_cost) =
+            item.ok_or_else(|| AppError::msg("采购明细中不存在该配件"))?;
         ensure(l.qty > 0 && returned + l.qty <= received, "退货数量超限")?;
         repo::apply_out_at_cost(
             &tx,
@@ -888,6 +2349,45 @@ pub fn return_purchase(
         "UPDATE purchase_returns SET total=?2 WHERE id=?1",
         params![ret_id, total],
     )?;
+    repo::audit(
+        &tx,
+        &auth.user_id,
+        "return_purchase",
+        "purchase_returns",
+        &ret_id,
+        &format!("退货 {} 分", total),
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn cancel_purchase(pool: &SqlitePool, auth: &AuthContext, po_id: &str) -> Result<()> {
+    auth.require(Permission::Purchase)?;
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let status: String = tx.query_row(
+        "SELECT status FROM purchase_orders WHERE id=?1",
+        [po_id],
+        |r| r.get(0),
+    )?;
+    let received: i64 = tx.query_row(
+        "SELECT COALESCE(SUM(received_qty),0) FROM purchase_items WHERE order_id=?1",
+        [po_id],
+        |r| r.get(0),
+    )?;
+    ensure(status == "draft" && received == 0, "仅未到货的采购单可取消")?;
+    tx.execute(
+        "UPDATE purchase_orders SET status='cancelled' WHERE id=?1",
+        [po_id],
+    )?;
+    repo::audit(
+        &tx,
+        &auth.user_id,
+        "cancel_purchase",
+        "purchase_orders",
+        po_id,
+        "取消采购单",
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -898,17 +2398,53 @@ pub fn create_sale(
     items: &[SaleItem],
     method: PaymentMethod,
     paid: Cents,
+    discount: Cents,
     customer_id: Option<&str>,
 ) -> Result<String> {
     auth.require(Permission::Collect)?;
     ensure(!items.is_empty(), "购物车为空")?;
+    ensure(discount >= 0, "优惠金额不能为负")?;
+    for it in items {
+        ensure(it.qty > 0, "销售数量必须大于 0")?;
+        ensure(it.unit_price >= 0, "销售单价不能为负")?;
+    }
+    let subtotal: Cents = items.iter().map(|it| it.qty * it.unit_price).sum();
+    ensure(discount <= subtotal, "优惠金额不能超过商品合计")?;
+    let total = subtotal - discount;
+    ensure(paid >= 0, "实收金额不能为负")?;
+    ensure(paid <= total, "实收金额不能超过应收金额")?;
     let mut conn = pool.get()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for it in items {
+        let active: Option<i64> = tx
+            .query_row("SELECT active FROM parts WHERE id=?1", [&it.part_id], |r| r.get(0))
+            .optional()?;
+        ensure(active == Some(1), "销售配件不存在或已停用")?;
+    }
+    if let Some(cid) = customer_id {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM customers WHERE id=?1)",
+            [cid],
+            |r| r.get(0),
+        )?;
+        ensure(exists, "客户不存在")?;
+    }
     let id = new_id();
     let no = repo::next_no(&tx, "sale")?;
-    let total: Cents = items.iter().map(|it| it.qty * it.unit_price).sum();
     let status = if paid >= total { "paid" } else { "credit" };
-    tx.execute("INSERT INTO orders(id,order_no,customer_id,total,paid,status,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![id,no,customer_id,total,paid,status,now_str()])?;
+    let payment_status = if paid >= total {
+        "paid"
+    } else if paid > 0 {
+        "partial"
+    } else {
+        "unpaid"
+    };
+    let debt = (total - paid).max(0);
+    tx.execute(
+        "INSERT INTO orders(id,order_no,customer_id,total,discount,paid,status,created_at,salesperson_id,payment_method_id,round_off_amount,current_debt,total_debt,payment_status,warehouse_id,store_id)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?5,?11,?11,?12,'wh_central','store_main')",
+        params![id, no, customer_id, total, discount, paid, status, now_str(), auth.user_id, method.as_str(), debt, payment_status],
+    )?;
     for it in items {
         let (_, move_id) = repo::apply_out(
             &tx,
@@ -919,13 +2455,19 @@ pub fn create_sale(
             &id,
             "零售出库",
             &auth.user_id,
-        )?;
+        )
+        .map_err(|e| AppError::msg(format!("{}：{}", it.name, e)))?;
         let unit_cost: Cost4 = tx.query_row(
             "SELECT unit_cost FROM stock_moves WHERE id=?1",
-            [move_id],
+            [&move_id],
             |r| r.get(0),
         )?;
-        tx.execute("INSERT INTO order_items(id,order_id,part_id,name,qty,unit_price,unit_cost) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![new_id(),id,it.part_id,it.name,it.qty,it.unit_price,unit_cost])?;
+        let name = if it.name.trim().is_empty() {
+            repo::part_name(&tx, &it.part_id)?
+        } else {
+            it.name.trim().to_string()
+        };
+        tx.execute("INSERT INTO order_items(id,order_id,part_id,name,qty,unit_price,unit_cost) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![new_id(),id,it.part_id,name,it.qty,it.unit_price,unit_cost])?;
     }
     if paid > 0 {
         add_payment(
@@ -945,7 +2487,7 @@ pub fn create_sale(
         "create_sale",
         "orders",
         &id,
-        &format!("{} 分", total),
+        &format!("应收 {} 分，优惠 {} 分，实收 {} 分", total, discount, paid),
     )?;
     tx.commit()?;
     Ok(id)
@@ -959,8 +2501,20 @@ pub fn repay_credit(
     method: PaymentMethod,
 ) -> Result<()> {
     auth.require(Permission::Collect)?;
+    ensure(amount > 0, "还款金额必须大于 0")?;
     let mut conn = pool.get()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let order: Option<(Cents, Cents, String)> = tx
+        .query_row(
+            "SELECT total,paid,status FROM orders WHERE id=?1",
+            [order_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let (total, paid, status) = order.ok_or_else(|| AppError::msg("零售单不存在"))?;
+    ensure(status == "credit", "仅赊账订单可还款")?;
+    ensure(paid + amount <= total, "还款金额超过未付金额")?;
+    let new_paid = paid + amount;
     add_payment(
         &tx,
         "sale",
@@ -971,7 +2525,27 @@ pub fn repay_credit(
         &auth.user_id,
         "赊账还款",
     )?;
-    tx.execute("UPDATE orders SET paid=paid+?2, status=CASE WHEN paid+?2>=total THEN 'paid' ELSE status END WHERE id=?1",params![order_id,amount])?;
+    let new_status = if new_paid >= total { "paid" } else { "credit" };
+    let new_payment_status = if new_paid >= total {
+        "paid"
+    } else if new_paid > 0 {
+        "partial"
+    } else {
+        "unpaid"
+    };
+    let new_debt = (total - new_paid).max(0);
+    tx.execute(
+        "UPDATE orders SET paid=?2, status=?3, payment_status=?4, current_debt=?5, total_debt=?5 WHERE id=?1",
+        params![order_id, new_paid, new_status, new_payment_status, new_debt],
+    )?;
+    repo::audit(
+        &tx,
+        &auth.user_id,
+        "repay_credit",
+        "orders",
+        order_id,
+        &format!("还款 {} 分，累计 {} 分", amount, new_paid),
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -984,15 +2558,44 @@ pub fn return_sale(
     method: PaymentMethod,
 ) -> Result<()> {
     auth.require(Permission::Collect)?;
+    ensure(!lines.is_empty(), "退货明细不能为空")?;
+    for (_, qty) in lines {
+        ensure(*qty > 0, "退货数量必须大于 0")?;
+    }
     let mut conn = pool.get()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let order: Option<(Cents, Cents, String)> = tx
+        .query_row(
+            "SELECT total,paid,status FROM orders WHERE id=?1",
+            [order_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let (total, paid, status) = order.ok_or_else(|| AppError::msg("零售单不存在"))?;
+    ensure(
+        !matches!(status.as_str(), "void" | "returned"),
+        "已作废或已全退的订单不可退货"
+    )?;
+    let prev_refund: Cents = tx.query_row(
+        "SELECT COALESCE(SUM(total_refund),0) FROM sales_returns WHERE order_id=?1",
+        [order_id],
+        |r| r.get(0),
+    )?;
     let no = repo::next_no(&tx, "sale_return")?;
     let ret_id = new_id();
     let mut refund = 0i64;
     tx.execute("INSERT INTO sales_returns(id,return_no,order_id,total_refund,operator,created_at) VALUES(?1,?2,?3,0,?4,?5)",params![ret_id,no,order_id,auth.user_id,now_str()])?;
     for (item_id, qty) in lines {
-        let (part_id,name,unit_price,unit_cost,ordered,returned): (String,String,Cents,Cost4,i64,i64)=tx.query_row("SELECT oi.part_id,oi.name,oi.unit_price,oi.unit_cost,oi.qty,COALESCE((SELECT SUM(qty) FROM sales_return_items WHERE order_item_id=oi.id),0) FROM order_items oi WHERE oi.id=?1 AND oi.order_id=?2",params![item_id,order_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?;
-        ensure(*qty > 0 && returned + *qty <= ordered, "退货数量超限")?;
+        let item: Option<(String, String, Cents, Cost4, i64, i64)> = tx
+            .query_row(
+                "SELECT oi.part_id,oi.name,oi.unit_price,oi.unit_cost,oi.qty,COALESCE((SELECT SUM(qty) FROM sales_return_items WHERE order_item_id=oi.id),0) FROM order_items oi WHERE oi.id=?1 AND oi.order_id=?2",
+                params![item_id, order_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()?;
+        let (part_id, _name, unit_price, unit_cost, ordered, returned) =
+            item.ok_or_else(|| AppError::msg("退货明细不存在"))?;
+        ensure(returned + *qty <= ordered, "退货数量超限")?;
         repo::apply_in(
             &tx,
             &part_id,
@@ -1006,23 +2609,44 @@ pub fn return_sale(
         )?;
         tx.execute("INSERT INTO sales_return_items(id,return_id,order_item_id,part_id,qty,unit_price,unit_cost) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![new_id(),ret_id,item_id,part_id,qty,unit_price,unit_cost])?;
         refund += *qty * unit_price;
-        let _ = name;
     }
+    // 有整单优惠时，累计退款不超过订单应收金额
+    let refund = refund.min((total - prev_refund).max(0));
     tx.execute(
         "UPDATE sales_returns SET total_refund=?2 WHERE id=?1",
         params![ret_id, refund],
     )?;
-    add_payment(
-        &tx,
-        "sale",
-        order_id,
-        "refund",
-        method,
-        refund,
-        &auth.user_id,
-        "零售退款",
+    let cash_refund = refund.min(paid);
+    if cash_refund > 0 {
+        add_payment(
+            &tx,
+            "sale",
+            order_id,
+            "refund",
+            method,
+            cash_refund,
+            &auth.user_id,
+            "零售退款",
+        )?;
+    }
+    let new_paid = paid - cash_refund;
+    let new_status = if prev_refund + refund >= total {
+        "returned"
+    } else {
+        "partial_return"
+    };
+    tx.execute(
+        "UPDATE orders SET paid=?2, status=?3 WHERE id=?1",
+        params![order_id, new_paid, new_status],
     )?;
-    tx.execute("UPDATE orders SET paid=MAX(0,paid-?2), status=CASE WHEN ?2>=total THEN 'returned' ELSE 'partial_return' END WHERE id=?1",params![order_id,refund])?;
+    repo::audit(
+        &tx,
+        &auth.user_id,
+        "return_sale",
+        "orders",
+        order_id,
+        &format!("退货 {} 分，现金退款 {} 分", refund, cash_refund),
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -1031,12 +2655,21 @@ pub fn void_sale(pool: &SqlitePool, auth: &AuthContext, order_id: &str) -> Resul
     auth.require(Permission::Collect)?;
     let mut conn = pool.get()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let (paid, status): (Cents, String) = tx.query_row(
-        "SELECT paid,status FROM orders WHERE id=?1",
-        [order_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+    let order: Option<(Cents, String)> = tx
+        .query_row(
+            "SELECT paid,status FROM orders WHERE id=?1",
+            [order_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (paid, status) = order.ok_or_else(|| AppError::msg("零售单不存在"))?;
     ensure(paid == 0 && status == "credit", "仅未付款赊账单可作废")?;
+    let has_returns: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sales_returns WHERE order_id=?1)",
+        [order_id],
+        |r| r.get(0),
+    )?;
+    ensure(!has_returns, "已发生退货的订单不可作废")?;
     let move_ids: Vec<String> = {
         let mut s=tx.prepare("SELECT id FROM stock_moves WHERE ref_type='sale' AND ref_id=?1 AND reversal_of IS NULL")?;
         let rows = s.query_map([order_id], |r| r.get(0))?;
@@ -1050,6 +2683,14 @@ pub fn void_sale(pool: &SqlitePool, auth: &AuthContext, order_id: &str) -> Resul
         repo::reverse_move(&tx, &m, &auth.user_id)?;
     }
     tx.execute("UPDATE orders SET status='void' WHERE id=?1", [order_id])?;
+    repo::audit(
+        &tx,
+        &auth.user_id,
+        "void_sale",
+        "orders",
+        order_id,
+        "作废赊账单并冲销出库",
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -1073,13 +2714,1117 @@ pub fn list_sales(pool: &SqlitePool, auth: &AuthContext) -> Result<Vec<SaleRow>>
         .map_err(Into::into)
 }
 
+pub fn sale_detail(pool: &SqlitePool, auth: &AuthContext, order_id: &str) -> Result<SaleDetail> {
+    auth.require(Permission::ReportDay)?;
+    let conn = pool.get()?;
+    let head = conn
+        .query_row(
+            "SELECT o.id,o.order_no,COALESCE(c.name,''),o.total,o.discount,o.paid,o.status,o.created_at
+             FROM orders o LEFT JOIN customers c ON c.id=o.customer_id WHERE o.id=?1",
+            [order_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Cents>(3)?,
+                    r.get::<_, Cents>(4)?,
+                    r.get::<_, Cents>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| AppError::msg("零售单不存在"))?;
+    let mut items = Vec::new();
+    {
+        let mut s = conn.prepare(
+            "SELECT oi.id,oi.part_id,oi.name,oi.qty,
+                    COALESCE((SELECT SUM(qty) FROM sales_return_items WHERE order_item_id=oi.id),0),
+                    oi.unit_price,oi.unit_cost
+             FROM order_items oi WHERE oi.order_id=?1 ORDER BY oi.rowid",
+        )?;
+        for row in s.query_map([order_id], |r| {
+            Ok(SaleItemRow {
+                id: r.get(0)?,
+                part_id: r.get(1)?,
+                name: r.get(2)?,
+                qty: r.get(3)?,
+                returned_qty: r.get(4)?,
+                unit_price: r.get(5)?,
+                unit_cost: r.get(6)?,
+            })
+        })? {
+            items.push(row?);
+        }
+    }
+    let payments = load_payments(&conn, "sale", order_id)?;
+    let (id, order_no, customer, total, discount, paid, status, created_at) = head;
+    Ok(SaleDetail {
+        id,
+        order_no,
+        customer,
+        total,
+        discount,
+        paid,
+        status,
+        created_at,
+        items,
+        payments,
+    })
+}
+
+pub fn list_stock_moves(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    part_id: Option<&str>,
+    keyword: &str,
+) -> Result<Vec<StockMoveRow>> {
+    auth.require(Permission::Inventory)?;
+    let conn = pool.get()?;
+    let kw = format!("%{}%", keyword.trim());
+    let pid = part_id.unwrap_or("");
+    let mut s = conn.prepare(
+        "SELECT sm.id,sm.part_id,COALESCE(p.name,''),COALESCE(p.sku,''),sm.move_type,sm.qty,sm.unit_cost,sm.amount,
+                COALESCE(sm.ref_type,''),COALESCE(sm.ref_id,''),COALESCE(sm.reversal_of,''),COALESCE(sm.note,''),
+                COALESCE(u.display_name, sm.operator, ''),sm.created_at
+         FROM stock_moves sm
+         LEFT JOIN parts p ON p.id=sm.part_id
+         LEFT JOIN users u ON u.id=sm.operator
+         WHERE (?1='' OR sm.part_id=?1)
+           AND (?2='' OR p.name LIKE ?2 OR p.sku LIKE ?2 OR sm.note LIKE ?2 OR sm.move_type LIKE ?2)
+         ORDER BY sm.created_at DESC, sm.rowid DESC LIMIT 500",
+    )?;
+    let rows = s.query_map(params![pid, kw], |r| {
+        Ok(StockMoveRow {
+            id: r.get(0)?,
+            part_id: r.get(1)?,
+            part_name: r.get(2)?,
+            sku: r.get(3)?,
+            move_type: r.get(4)?,
+            qty: r.get(5)?,
+            unit_cost: r.get(6)?,
+            amount: r.get(7)?,
+            ref_type: r.get(8)?,
+            ref_id: r.get(9)?,
+            reversal_of: r.get(10)?,
+            note: r.get(11)?,
+            operator: r.get(12)?,
+            created_at: r.get(13)?,
+        })
+    })?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}
+
+pub fn adjust_stock(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    part_id: &str,
+    delta: i64,
+    reason: &str,
+) -> Result<()> {
+    auth.require(Permission::Inventory)?;
+    ensure(delta != 0, "调整数量不能为 0")?;
+    ensure(!reason.trim().is_empty(), "请填写调整原因")?;
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (before_qty, avg4, _before_amount) = repo::load_inventory(&tx, part_id)?;
+    if delta > 0 {
+        let cost4 = if avg4 > 0 { avg4 } else { 0 };
+        let move_id = repo::apply_in(
+            &tx,
+            part_id,
+            delta,
+            cost4,
+            MoveType::Adjust,
+            "adjust",
+            "",
+            reason.trim(),
+            &auth.user_id,
+        )?;
+        let _ = move_id;
+    } else {
+        let _ = repo::apply_out(
+            &tx,
+            part_id,
+            -delta,
+            MoveType::Adjust,
+            "adjust",
+            "",
+            reason.trim(),
+            &auth.user_id,
+        )?;
+    }
+    repo::audit(
+        &tx,
+        &auth.user_id,
+        "adjust_stock",
+        "parts",
+        part_id,
+        &format!("{} → {}（{}）", before_qty, before_qty + delta, reason.trim()),
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn scrap_stock(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    part_id: &str,
+    qty: i64,
+    reason: &str,
+) -> Result<()> {
+    auth.require(Permission::Inventory)?;
+    ensure(qty > 0, "报废数量必须大于 0")?;
+    ensure(!reason.trim().is_empty(), "请填写报废原因")?;
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (before_qty, _, _) = repo::load_inventory(&tx, part_id)?;
+    let (cost, _move_id) = repo::apply_out(
+        &tx,
+        part_id,
+        qty,
+        MoveType::OutScrap,
+        "scrap",
+        "",
+        reason.trim(),
+        &auth.user_id,
+    )?;
+    repo::audit(
+        &tx,
+        &auth.user_id,
+        "scrap_stock",
+        "parts",
+        part_id,
+        &format!("{} → {}，损失 {} 分（{}）", before_qty, before_qty - qty, cost, reason.trim()),
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn reverse_stock_move(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    move_id: &str,
+    reason: &str,
+) -> Result<()> {
+    auth.require(Permission::Inventory)?;
+    ensure(!reason.trim().is_empty(), "请填写冲销原因")?;
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM stock_moves WHERE id=?1)",
+        [move_id],
+        |r| r.get(0),
+    )?;
+    ensure(exists, "库存流水不存在")?;
+    repo::reverse_move(&tx, move_id, &auth.user_id)?;
+    repo::audit(
+        &tx,
+        &auth.user_id,
+        "reverse_stock_move",
+        "stock_moves",
+        move_id,
+        reason.trim(),
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn create_stocktake(pool: &SqlitePool, auth: &AuthContext) -> Result<String> {
+    auth.require(Permission::Inventory)?;
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let open: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM stocktakes WHERE status='open')",
+        [],
+        |r| r.get(0),
+    )?;
+    ensure(!open, "存在未确认的盘点单，请先确认或作废")?;
+    let id = new_id();
+    tx.execute(
+        "INSERT OR IGNORE INTO sequences(name,prefix,current,width) VALUES('stocktake','ST',0,5)",
+        [],
+    )?;
+    let no = repo::next_no(&tx, "stocktake")?;
+    tx.execute(
+        "INSERT INTO stocktakes(id,stocktake_no,status,created_at) VALUES(?1,?2,'open',?3)",
+        params![id, no, now_str()],
+    )?;
+    let items: Vec<(String, i64)> = {
+        let mut s = tx.prepare(
+            "SELECT p.id, COALESCE(i.qty,0) FROM parts p LEFT JOIN inventory i ON i.part_id=p.id WHERE p.active=1 ORDER BY p.name",
+        )?;
+        let rows = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mut v = Vec::new();
+        for row in rows {
+            v.push(row?);
+        }
+        v
+    };
+    for (part_id, system_qty) in items {
+        tx.execute(
+            "INSERT INTO stocktake_items(id,stocktake_id,part_id,system_qty,actual_qty,diff) VALUES(?1,?2,?3,?4,?4,0)",
+            params![new_id(), id, part_id, system_qty],
+        )?;
+    }
+    repo::audit(
+        &tx,
+        &auth.user_id,
+        "create_stocktake",
+        "stocktakes",
+        &id,
+        &no,
+    )?;
+    tx.commit()?;
+    Ok(id)
+}
+
+pub fn list_stocktakes(pool: &SqlitePool, auth: &AuthContext) -> Result<Vec<StocktakeRow>> {
+    auth.require(Permission::Inventory)?;
+    let conn = pool.get()?;
+    let mut s = conn.prepare(
+        "SELECT s.id,s.stocktake_no,s.status,s.created_at,COALESCE(s.confirmed_at,''),
+                (SELECT COUNT(*) FROM stocktake_items si WHERE si.stocktake_id=s.id)
+         FROM stocktakes s ORDER BY s.created_at DESC LIMIT 100",
+    )?;
+    let rows = s.query_map([], |r| {
+        Ok(StocktakeRow {
+            id: r.get(0)?,
+            stocktake_no: r.get(1)?,
+            status: r.get(2)?,
+            created_at: r.get(3)?,
+            confirmed_at: r.get(4)?,
+            item_count: r.get(5)?,
+        })
+    })?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}
+
+pub fn stocktake_detail(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    stocktake_id: &str,
+) -> Result<Vec<StocktakeItemRow>> {
+    auth.require(Permission::Inventory)?;
+    let conn = pool.get()?;
+    let mut s = conn.prepare(
+        "SELECT si.part_id,COALESCE(p.sku,''),COALESCE(p.name,''),si.system_qty,si.actual_qty,si.diff,COALESCE(i.qty,0)
+         FROM stocktake_items si
+         LEFT JOIN parts p ON p.id=si.part_id
+         LEFT JOIN inventory i ON i.part_id=si.part_id
+         WHERE si.stocktake_id=?1 ORDER BY p.name",
+    )?;
+    let rows = s.query_map([stocktake_id], |r| {
+        Ok(StocktakeItemRow {
+            part_id: r.get(0)?,
+            sku: r.get(1)?,
+            name: r.get(2)?,
+            system_qty: r.get(3)?,
+            actual_qty: r.get(4)?,
+            diff: r.get(5)?,
+            current_qty: r.get(6)?,
+        })
+    })?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}
+
+pub fn confirm_stocktake(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    stocktake_id: &str,
+    actuals: &[(String, i64)],
+) -> Result<()> {
+    auth.require(Permission::Inventory)?;
+    ensure(!actuals.is_empty(), "请录入门店实盘数量")?;
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let status: Option<String> = tx
+        .query_row(
+            "SELECT status FROM stocktakes WHERE id=?1",
+            [stocktake_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let status = status.ok_or_else(|| AppError::msg("盘点单不存在"))?;
+    ensure(status == "open", "该盘点单已确认")?;
+    let mut seen = std::collections::HashSet::new();
+    let mut changes = 0i64;
+    for (part_id, actual) in actuals {
+        ensure(*actual >= 0, "实盘数量不能为负")?;
+        ensure(seen.insert(part_id.clone()), "盘点明细中配件重复")?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM stocktake_items WHERE stocktake_id=?1 AND part_id=?2)",
+            params![stocktake_id, part_id],
+            |r| r.get(0),
+        )?;
+        ensure(exists, "盘点明细中不存在该配件")?;
+        let (_, avg4, _) = repo::load_inventory(&tx, part_id)?;
+        let current: i64 = tx.query_row(
+            "SELECT qty FROM inventory WHERE part_id=?1",
+            [part_id],
+            |r| r.get(0),
+        )?;
+        let diff = *actual - current;
+        if diff > 0 {
+            let cost4 = if avg4 > 0 { avg4 } else { 0 };
+            repo::apply_in(
+                &tx,
+                part_id,
+                diff,
+                cost4,
+                MoveType::Adjust,
+                "stocktake",
+                stocktake_id,
+                "盘盈调整",
+                &auth.user_id,
+            )?;
+        } else if diff < 0 {
+            repo::apply_out(
+                &tx,
+                part_id,
+                -diff,
+                MoveType::Adjust,
+                "stocktake",
+                stocktake_id,
+                "盘亏调整",
+                &auth.user_id,
+            )?;
+        }
+        tx.execute(
+            "UPDATE stocktake_items SET actual_qty=?3, diff=?4 WHERE stocktake_id=?1 AND part_id=?2",
+            params![stocktake_id, part_id, actual, diff],
+        )?;
+        if diff != 0 {
+            changes += 1;
+        }
+    }
+    tx.execute(
+        "UPDATE stocktakes SET status='confirmed', confirmed_at=?2 WHERE id=?1",
+        params![stocktake_id, now_str()],
+    )?;
+    repo::audit(
+        &tx,
+        &auth.user_id,
+        "confirm_stocktake",
+        "stocktakes",
+        stocktake_id,
+        &format!("调整 {} 个 SKU", changes),
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn cancel_stocktake(pool: &SqlitePool, auth: &AuthContext, stocktake_id: &str) -> Result<()> {
+    auth.require(Permission::Inventory)?;
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let status: Option<String> = tx
+        .query_row(
+            "SELECT status FROM stocktakes WHERE id=?1",
+            [stocktake_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    ensure(
+        status.as_deref() == Some("open"),
+        "仅未确认的盘点单可作废"
+    )?;
+    tx.execute(
+        "UPDATE stocktakes SET status='cancelled' WHERE id=?1",
+        [stocktake_id],
+    )?;
+    repo::audit(
+        &tx,
+        &auth.user_id,
+        "cancel_stocktake",
+        "stocktakes",
+        stocktake_id,
+        "作废盘点单",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn dict_pairs(conn: &rusqlite::Connection, sql: &str) -> Result<Vec<(String, String)>> {
+    let mut s = conn.prepare(sql)?;
+    let rows = s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}
+
+pub fn list_dictionaries(pool: &SqlitePool) -> Result<Dictionaries> {
+    let conn = pool.get()?;
+    let mut d = Dictionaries::default();
+    d.customer_categories =
+        dict_pairs(&conn, "SELECT id,category_name FROM customer_categories ORDER BY category_name")?;
+    d.customer_levels =
+        dict_pairs(&conn, "SELECT id,level_name FROM customer_levels ORDER BY level_name")?;
+    d.supplier_categories =
+        dict_pairs(&conn, "SELECT id,category_name FROM supplier_categories ORDER BY category_name")?;
+    d.stores = dict_pairs(
+        &conn,
+        "SELECT id,store_name FROM stores ORDER BY CASE WHEN status='active' THEN 0 ELSE 1 END, store_name",
+    )?;
+    d.warehouses =
+        dict_pairs(&conn, "SELECT id,warehouse_name FROM warehouses ORDER BY warehouse_name")?;
+    d.payment_methods = dict_pairs(
+        &conn,
+        "SELECT id,method_name FROM payment_methods WHERE is_active=1 ORDER BY is_default DESC, method_name",
+    )?;
+    d.product_categories =
+        dict_pairs(&conn, "SELECT id,category_name FROM product_categories ORDER BY category_name")?;
+    d.product_brands =
+        dict_pairs(&conn, "SELECT id,brand_name FROM product_brands ORDER BY brand_name")?;
+    d.product_models =
+        dict_pairs(&conn, "SELECT id,model_name FROM product_models ORDER BY model_name")?;
+    d.product_specifications = dict_pairs(
+        &conn,
+        "SELECT id,specification_name FROM product_specifications ORDER BY specification_name",
+    )?;
+    d.repair_project_categories = dict_pairs(
+        &conn,
+        "SELECT id,category_name FROM repair_project_categories ORDER BY category_name",
+    )?;
+    d.repair_progresses =
+        dict_pairs(&conn, "SELECT id,progress_name FROM repair_progresses ORDER BY progress_code")?;
+    {
+        let mut s = conn.prepare(
+            "SELECT id,project_name,labor_cost FROM repair_projects ORDER BY category_id, project_name",
+        )?;
+        let rows = s.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Cents>(2)?))
+        })?;
+        for row in rows {
+            d.repair_projects.push(row?);
+        }
+    }
+    {
+        let mut s = conn.prepare(
+            "SELECT id,item_name,item_type FROM income_expense_items ORDER BY item_type, item_name",
+        )?;
+        let rows = s.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        })?;
+        for row in rows {
+            d.income_expense_items.push(row?);
+        }
+    }
+    d.notification_templates = {
+        let mut s = conn.prepare(
+            "SELECT id,template_name,template_content FROM notification_templates ORDER BY template_name",
+        )?;
+        let rows = s.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    {
+        let mut s = conn.prepare(
+            "SELECT l.created_at, COALESCE(u.display_name, COALESCE(l.user_id,'')), l.action, COALESCE(l.detail,'')
+             FROM audit_logs l LEFT JOIN users u ON u.id=l.user_id
+             ORDER BY l.created_at DESC LIMIT 100",
+        )?;
+        let rows = s.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+        })?;
+        for row in rows {
+            d.operation_logs.push(row?);
+        }
+    }
+    Ok(d)
+}
+
+fn dict_add_exists(
+    tx: &rusqlite::Transaction,
+    table: &str,
+    name_col: &str,
+    name: &str,
+) -> Result<bool> {
+    let exists: bool = tx.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {name_col}=?1)"),
+        [name],
+        |r| r.get(0),
+    )?;
+    Ok(exists)
+}
+
+/// 新增基础资料字典项；`section` 与基础资料子页面序号一致。
+/// `value`：维修项目为工时费（元），收支项目为 income/expense/both，通知模板为模板内容。
+pub fn add_dictionary_item(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    section: usize,
+    name: &str,
+    value: &str,
+) -> Result<()> {
+    auth.require(Permission::ManageSettings)?;
+    let name = name.trim();
+    ensure(!name.is_empty(), "名称不能为空")?;
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let id = new_id();
+    let now = now_str();
+    let label: &str = match section {
+        0 => "客户类别",
+        1 => "客户等级",
+        2 => "供应商类别",
+        3 => "门店",
+        4 => "仓库",
+        5 => "收付款方式",
+        6 => "配件分类",
+        7 => "配件品牌",
+        8 => "手机型号",
+        9 => "配件规格",
+        10 => "维修项目类别",
+        11 => "维修项目",
+        12 => "维修进度",
+        13 => "收支项目",
+        14 => "通知模板",
+        15 => return Err(AppError::msg("操作日志不支持添加")),
+        _ => return Err(AppError::msg("未知的基础资料分类")),
+    };
+    match section {
+        0 | 1 | 2 | 6 | 7 | 8 | 9 | 10 => {
+            let (table, col) = match section {
+                0 => ("customer_categories", "category_name"),
+                1 => ("customer_levels", "level_name"),
+                2 => ("supplier_categories", "category_name"),
+                6 => ("product_categories", "category_name"),
+                7 => ("product_brands", "brand_name"),
+                8 => ("product_models", "model_name"),
+                9 => ("product_specifications", "specification_name"),
+                _ => ("repair_project_categories", "category_name"),
+            };
+            ensure(!dict_add_exists(&tx, table, col, name)?, "该名称已存在")?;
+            tx.execute(
+                &format!("INSERT INTO {table}(id,{col}) VALUES(?1,?2)"),
+                params![id, name],
+            )?;
+        }
+        3 => {
+            ensure(
+                !dict_add_exists(&tx, "stores", "store_name", name)?,
+                "门店名称已存在",
+            )?;
+            tx.execute(
+                "INSERT INTO stores(id,store_name,created_at,updated_at) VALUES(?1,?2,?3,?4)",
+                params![id, name, now, now],
+            )?;
+        }
+        4 => {
+            ensure(
+                !dict_add_exists(&tx, "warehouses", "warehouse_name", name)?,
+                "仓库名称已存在",
+            )?;
+            tx.execute(
+                "INSERT INTO warehouses(id,warehouse_name,created_at,updated_at) VALUES(?1,?2,?3,?4)",
+                params![id, name, now, now],
+            )?;
+        }
+        5 => {
+            ensure(
+                !dict_add_exists(&tx, "payment_methods", "method_name", name)?,
+                "收付款方式已存在",
+            )?;
+            tx.execute(
+                "INSERT INTO payment_methods(id,method_name,is_default,is_active) VALUES(?1,?2,0,1)",
+                params![id, name],
+            )?;
+        }
+        11 => {
+            ensure(
+                !dict_add_exists(&tx, "repair_projects", "project_name", name)?,
+                "维修项目已存在",
+            )?;
+            let cost = if value.trim().is_empty() {
+                0
+            } else {
+                parse_money_cents(value).ok_or_else(|| AppError::msg("工时费格式不正确"))?
+            };
+            ensure(cost >= 0, "工时费不能为负")?;
+            tx.execute(
+                "INSERT INTO repair_projects(id,project_name,labor_cost) VALUES(?1,?2,?3)",
+                params![id, name, cost],
+            )?;
+        }
+        12 => {
+            ensure(
+                !dict_add_exists(&tx, "repair_progresses", "progress_name", name)?,
+                "维修进度已存在",
+            )?;
+            let code = format!("custom_{}", &id[..8]);
+            tx.execute(
+                "INSERT INTO repair_progresses(id,progress_code,progress_name) VALUES(?1,?2,?3)",
+                params![id, code, name],
+            )?;
+        }
+        13 => {
+            let item_type = match value.trim() {
+                "income" | "expense" | "both" => value.trim(),
+                "" => "both",
+                _ => return Err(AppError::msg("收支类型无效")),
+            };
+            ensure(
+                !dict_add_exists(&tx, "income_expense_items", "item_name", name)?,
+                "收支项目已存在",
+            )?;
+            tx.execute(
+                "INSERT INTO income_expense_items(id,item_name,item_type) VALUES(?1,?2,?3)",
+                params![id, name, item_type],
+            )?;
+        }
+        14 => {
+            ensure(
+                !dict_add_exists(&tx, "notification_templates", "template_name", name)?,
+                "通知模板已存在",
+            )?;
+            let content = value.trim();
+            ensure(!content.is_empty(), "请输入模板内容")?;
+            tx.execute(
+                "INSERT INTO notification_templates(id,template_name,template_content) VALUES(?1,?2,?3)",
+                params![id, name, content],
+            )?;
+        }
+        _ => return Err(AppError::msg("未知的基础资料分类")),
+    }
+    repo::audit(
+        &tx,
+        &auth.user_id,
+        "add_dictionary_item",
+        "dictionary",
+        &id,
+        &format!("新增{}：{}", label, name),
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn dict_table_col(section: usize) -> Option<(&'static str, &'static str)> {
+    match section {
+        0 => Some(("customer_categories", "category_name")),
+        1 => Some(("customer_levels", "level_name")),
+        2 => Some(("supplier_categories", "category_name")),
+        3 => Some(("stores", "store_name")),
+        4 => Some(("warehouses", "warehouse_name")),
+        5 => Some(("payment_methods", "method_name")),
+        6 => Some(("product_categories", "category_name")),
+        7 => Some(("product_brands", "brand_name")),
+        8 => Some(("product_models", "model_name")),
+        9 => Some(("product_specifications", "specification_name")),
+        10 => Some(("repair_project_categories", "category_name")),
+        11 => Some(("repair_projects", "project_name")),
+        12 => Some(("repair_progresses", "progress_name")),
+        13 => Some(("income_expense_items", "item_name")),
+        14 => Some(("notification_templates", "template_name")),
+        _ => None,
+    }
+}
+
+fn dict_section_label(section: usize) -> &'static str {
+    match section {
+        0 => "客户类别",
+        1 => "客户等级",
+        2 => "供应商类别",
+        3 => "门店",
+        4 => "仓库",
+        5 => "收付款方式",
+        6 => "配件分类",
+        7 => "配件品牌",
+        8 => "手机型号",
+        9 => "配件规格",
+        10 => "维修项目类别",
+        11 => "维修项目",
+        12 => "维修进度",
+        13 => "收支项目",
+        14 => "通知模板",
+        _ => "基础资料",
+    }
+}
+
+fn dict_table_has(
+    tx: &rusqlite::Transaction,
+    table: &str,
+    col: &str,
+    value: &str,
+) -> Result<bool> {
+    let exists: bool = tx.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {col}=?1)"),
+        [value],
+        |r| r.get(0),
+    )?;
+    Ok(exists)
+}
+
+/// 编辑基础资料字典项；`id` 为对应子页面中的记录主键。
+pub fn update_dictionary_item(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    section: usize,
+    id: &str,
+    name: &str,
+    value: &str,
+) -> Result<()> {
+    auth.require(Permission::ManageSettings)?;
+    let (table, col) = dict_table_col(section)
+        .ok_or_else(|| AppError::msg("操作日志不支持编辑"))?;
+    let label = dict_section_label(section);
+    let name = name.trim();
+    let id = id.trim();
+    ensure(!name.is_empty(), "名称不能为空")?;
+    ensure(!id.is_empty(), "记录不存在或已被删除")?;
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let exists: bool = tx.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id=?1)"),
+        [id],
+        |r| r.get(0),
+    )?;
+    ensure(exists, "记录不存在或已被删除")?;
+    let duplicate: bool = tx.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {col}=?1 AND id<>?2)"),
+        params![name, id],
+        |r| r.get(0),
+    )?;
+    ensure(!duplicate, "该名称已存在")?;
+    match section {
+        3 | 4 => {
+            let now = now_str();
+            tx.execute(
+                &format!("UPDATE {table} SET {col}=?2, updated_at=?3 WHERE id=?1"),
+                params![id, name, now],
+            )?;
+        }
+        11 => {
+            let cost = if value.trim().is_empty() {
+                0
+            } else {
+                parse_money_cents(value).ok_or_else(|| AppError::msg("工时费格式不正确"))?
+            };
+            ensure(cost >= 0, "工时费不能为负")?;
+            tx.execute(
+                "UPDATE repair_projects SET project_name=?2, labor_cost=?3 WHERE id=?1",
+                params![id, name, cost],
+            )?;
+        }
+        13 => {
+            let item_type = match value.trim() {
+                "income" | "expense" | "both" => value.trim(),
+                "" => "both",
+                _ => return Err(AppError::msg("收支类型无效")),
+            };
+            tx.execute(
+                "UPDATE income_expense_items SET item_name=?2, item_type=?3 WHERE id=?1",
+                params![id, name, item_type],
+            )?;
+        }
+        14 => {
+            let content = value.trim();
+            ensure(!content.is_empty(), "请输入模板内容")?;
+            tx.execute(
+                "UPDATE notification_templates SET template_name=?2, template_content=?3 WHERE id=?1",
+                params![id, name, content],
+            )?;
+        }
+        _ => {
+            tx.execute(
+                &format!("UPDATE {table} SET {col}=?2 WHERE id=?1"),
+                params![id, name],
+            )?;
+        }
+    }
+    repo::audit(
+        &tx,
+        &auth.user_id,
+        "update_dictionary_item",
+        "dictionary",
+        id,
+        &format!("编辑{}：{}", label, name),
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// 删除基础资料字典项；被业务数据引用的记录会给出明确提示并拒绝删除。
+pub fn delete_dictionary_item(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    section: usize,
+    id: &str,
+) -> Result<()> {
+    auth.require(Permission::ManageSettings)?;
+    let (table, col) = dict_table_col(section)
+        .ok_or_else(|| AppError::msg("操作日志不支持删除"))?;
+    let label = dict_section_label(section);
+    let id = id.trim();
+    ensure(!id.is_empty(), "记录不存在或已被删除")?;
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let name: Option<String> = tx
+        .query_row(
+            &format!("SELECT {col} FROM {table} WHERE id=?1"),
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let name = name.ok_or_else(|| AppError::msg("记录不存在或已被删除"))?;
+    match section {
+        6 => ensure(
+            !dict_table_has(&tx, "parts", "category", &name)?,
+            "该配件分类已被配件档案引用，无法删除",
+        )?,
+        7 => ensure(
+            !dict_table_has(&tx, "parts", "brand", &name)?,
+            "该配件品牌已被配件档案引用，无法删除",
+        )?,
+        _ => {}
+    }
+    let refs: &[(&str, &str)] = match section {
+        0 => &[("customers", "customer_type")],
+        1 => &[("customers", "level_id")],
+        2 => &[("suppliers", "category_id")],
+        3 => &[
+            ("purchase_orders", "store_id"),
+            ("orders", "store_id"),
+            ("inventory", "store_id"),
+            ("income_expenses", "store_id"),
+        ],
+        4 => &[
+            ("purchase_orders", "warehouse_id"),
+            ("orders", "warehouse_id"),
+            ("inventory", "warehouse_id"),
+        ],
+        5 => &[
+            ("purchase_orders", "payment_method_id"),
+            ("orders", "payment_method_id"),
+            ("income_expenses", "payment_method_id"),
+        ],
+        8 => &[("parts", "model_id")],
+        9 => &[("parts", "specification_id")],
+        10 => &[("repair_projects", "category_id")],
+        11 => &[("repair_orders", "repair_project_id")],
+        13 => &[("income_expenses", "item_id")],
+        _ => &[],
+    };
+    for (ref_table, ref_col) in refs {
+        ensure(
+            !dict_table_has(&tx, ref_table, ref_col, id)?,
+            &format!("该{label}已被业务数据引用，无法删除"),
+        )?;
+    }
+    tx.execute(&format!("DELETE FROM {table} WHERE id=?1"), params![id])
+        .map_err(|e| AppError::msg(format!("{label}删除失败：{e}")))?;
+    repo::audit(
+        &tx,
+        &auth.user_id,
+        "delete_dictionary_item",
+        "dictionary",
+        id,
+        &format!("删除{}：{}", label, name),
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn list_income_expenses(pool: &SqlitePool, auth: &AuthContext) -> Result<Vec<IncomeExpenseRow>> {
+    auth.require(Permission::ReportAll)?;
+    let conn = pool.get()?;
+    let mut s = conn.prepare(
+        "SELECT ie.id,ie.income_expense_time,ie.type,COALESCE(ii.item_name,''),COALESCE(st.store_name,''),
+                COALESCE(pm.method_name,''),ie.amount,COALESCE(u.display_name,''),COALESCE(ie.remarks,'')
+         FROM income_expenses ie
+         LEFT JOIN income_expense_items ii ON ii.id=ie.item_id
+         LEFT JOIN stores st ON st.id=ie.store_id
+         LEFT JOIN payment_methods pm ON pm.id=ie.payment_method_id
+         LEFT JOIN users u ON u.id=ie.operator_id
+         ORDER BY ie.income_expense_time DESC LIMIT 500",
+    )?;
+    let rows = s.query_map([], |r| {
+        Ok(IncomeExpenseRow {
+            id: r.get(0)?,
+            occurred_at: r.get(1)?,
+            kind: r.get(2)?,
+            item_name: r.get(3)?,
+            store_name: r.get(4)?,
+            method_name: r.get(5)?,
+            amount: r.get(6)?,
+            operator: r.get(7)?,
+            remarks: r.get(8)?,
+        })
+    })?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create_income_expense(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    kind: &str,
+    item_id: &str,
+    amount: Cents,
+    method_id: &str,
+    store_id: &str,
+    remarks: &str,
+) -> Result<()> {
+    auth.require(Permission::ReportAll)?;
+    ensure(kind == "income" || kind == "expense", "收支类型无效")?;
+    ensure(amount > 0, "收支金额必须大于 0")?;
+    ensure(!item_id.trim().is_empty(), "请选择收支项目")?;
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let item: Option<(String, String)> = tx
+        .query_row(
+            "SELECT item_name,item_type FROM income_expense_items WHERE id=?1",
+            [item_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (item_name, item_type) = item.ok_or_else(|| AppError::msg("收支项目不存在"))?;
+    ensure(
+        item_type == kind || item_type == "both",
+        "收支项目与收支类型不匹配",
+    )?;
+    let method_ok: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM payment_methods WHERE id=?1 AND is_active=1)",
+        [method_id],
+        |r| r.get(0),
+    )?;
+    ensure(method_ok, "收付款方式不存在或已停用")?;
+    let store_ok: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM stores WHERE id=?1)",
+        [store_id],
+        |r| r.get(0),
+    )?;
+    ensure(store_ok, "门店不存在")?;
+    let id = new_id();
+    tx.execute(
+        "INSERT INTO income_expenses(id,income_expense_time,store_id,item_id,payment_method_id,amount,type,operator_id,remarks)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![id, now_str(), store_id, item_id, method_id, amount, kind, auth.user_id, remarks.trim()],
+    )?;
+    repo::audit(
+        &tx,
+        &auth.user_id,
+        "create_income_expense",
+        "income_expenses",
+        &id,
+        &format!("{} {} 分", item_name, amount),
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn list_recycle_orders(pool: &SqlitePool, auth: &AuthContext) -> Result<Vec<RecycleRow>> {
+    auth.require(Permission::Inventory)?;
+    let conn = pool.get()?;
+    let mut s = conn.prepare(
+        "SELECT ro.id,ro.recycle_no,COALESCE(c.name,''),COALESCE(ro.serial_number,''),COALESCE(p.name,''),
+                ro.quantity,ro.price,COALESCE(u.display_name,''),ro.recycle_time,COALESCE(ro.remarks,'')
+         FROM recycle_orders ro
+         LEFT JOIN customers c ON c.id=ro.customer_id
+         LEFT JOIN parts p ON p.id=ro.product_id
+         LEFT JOIN users u ON u.id=ro.recycler_id
+         ORDER BY ro.recycle_time DESC LIMIT 500",
+    )?;
+    let rows = s.query_map([], |r| {
+        Ok(RecycleRow {
+            id: r.get(0)?,
+            recycle_no: r.get(1)?,
+            customer: r.get(2)?,
+            serial_number: r.get(3)?,
+            part_name: r.get(4)?,
+            quantity: r.get(5)?,
+            price: r.get(6)?,
+            recycler: r.get(7)?,
+            recycle_time: r.get(8)?,
+            remarks: r.get(9)?,
+        })
+    })?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create_recycle_order(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    customer_name: &str,
+    phone: &str,
+    serial_number: &str,
+    part_id: &str,
+    qty: i64,
+    price: Cents,
+    remarks: &str,
+) -> Result<String> {
+    auth.require(Permission::Inventory)?;
+    ensure(
+        !customer_name.trim().is_empty() && !phone.trim().is_empty(),
+        "回收客户姓名与手机号必填",
+    )?;
+    ensure(qty > 0, "回收数量必须大于 0")?;
+    ensure(price >= 0, "回收单价不能为负")?;
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let active: Option<i64> = tx
+        .query_row("SELECT active FROM parts WHERE id=?1", [part_id], |r| r.get(0))
+        .optional()?;
+    ensure(active == Some(1), "回收配件不存在或已停用")?;
+    let customer_id = find_or_create_customer(&tx, customer_name.trim(), phone.trim())?;
+    let id = new_id();
+    let no = repo::next_no(&tx, "recycle")?;
+    tx.execute(
+        "INSERT INTO recycle_orders(id,recycle_no,customer_id,serial_number,product_id,quantity,price,recycler_id,recycle_time,remarks)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        params![
+            id,
+            no,
+            customer_id,
+            serial_number.trim(),
+            part_id,
+            qty,
+            price,
+            auth.user_id,
+            now_str(),
+            remarks.trim()
+        ],
+    )?;
+    repo::apply_in(
+        &tx,
+        part_id,
+        qty,
+        price * 100,
+        MoveType::InRecycle,
+        "recycle",
+        &id,
+        "回收入库",
+        &auth.user_id,
+    )?;
+    repo::audit(
+        &tx,
+        &auth.user_id,
+        "create_recycle_order",
+        "recycle_orders",
+        &id,
+        &format!("{} 数量 {} 单价 {} 分", no, qty, price),
+    )?;
+    tx.commit()?;
+    Ok(id)
+}
+
 pub fn dashboard(pool: &SqlitePool, auth: &AuthContext) -> Result<DashboardData> {
     auth.require(Permission::ReportDay)?;
     let conn = pool.get()?;
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     let mut d = DashboardData {
         today_revenue: conn.query_row(
-            "SELECT COALESCE(SUM(CASE WHEN kind='refund' THEN -amount ELSE amount END),0) FROM payments WHERE substr(created_at,1,10)=?1",
+            "SELECT COALESCE((SELECT SUM(final_fee) FROM repair_orders WHERE status='done' AND substr(COALESCE(paid_at,created_at),1,10)=?1),0)
+                  + COALESCE((SELECT SUM(total) FROM orders WHERE status<>'void' AND substr(created_at,1,10)=?1),0)
+                  - COALESCE((SELECT SUM(total_refund) FROM sales_returns WHERE substr(created_at,1,10)=?1),0)",
             [&today],
             |r| r.get(0),
         )?,
@@ -1125,18 +3870,25 @@ pub fn dashboard(pool: &SqlitePool, auth: &AuthContext) -> Result<DashboardData>
         }
     }
     {
-        let mut s=conn.prepare("SELECT p.id,p.sku,p.name,p.category,COALESCE(i.qty,0),COALESCE(i.avg_cost,0),p.sale_price,p.min_qty,COALESCE((SELECT group_concat(m.brand||' '||m.name,' / ') FROM part_compat pc JOIN models m ON m.id=pc.model_id WHERE pc.part_id=p.id),'') FROM parts p LEFT JOIN inventory i ON i.part_id=p.id WHERE p.active=1 AND COALESCE(i.qty,0)<=p.min_qty ORDER BY COALESCE(i.qty,0) LIMIT 8")?;
+        let mut s=conn.prepare("SELECT p.id,p.sku,p.name,p.category,COALESCE(i.qty,0),COALESCE(i.avg_cost,0),p.sale_price,p.min_qty,COALESCE((SELECT group_concat(m.brand||' '||m.name,' / ') FROM part_compat pc JOIN models m ON m.id=pc.model_id WHERE pc.part_id=p.id),''),COALESCE(p.brand,'') FROM parts p LEFT JOIN inventory i ON i.part_id=p.id WHERE p.active=1 AND COALESCE(i.qty,0)<=p.min_qty ORDER BY COALESCE(i.qty,0) LIMIT 8")?;
         for row in s.query_map([], |r| {
             Ok(PartRow {
                 id: r.get(0)?,
                 sku: r.get(1)?,
                 name: r.get(2)?,
                 category: r.get(3)?,
+                brand: r.get(9)?,
                 qty: r.get(4)?,
                 avg_cost: r.get(5)?,
                 sale_price: r.get(6)?,
                 min_qty: r.get(7)?,
                 compat: r.get(8)?,
+                specification: String::new(),
+                cost_price: 0,
+                expiry_date: 0,
+                initial_stock: 0,
+                remarks: String::new(),
+                barcode: String::new(),
             })
         })? {
             d.low_stock.push(row?);
@@ -1148,34 +3900,204 @@ pub fn dashboard(pool: &SqlitePool, auth: &AuthContext) -> Result<DashboardData>
 pub fn reports(pool: &SqlitePool, auth: &AuthContext) -> Result<ReportData> {
     auth.require(Permission::ReportAll)?;
     let conn = pool.get()?;
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     let mut r = ReportData::default();
-    let repair_revenue: Cents = conn.query_row("SELECT COALESCE(SUM(final_fee),0) FROM repair_orders WHERE status='done' AND substr(COALESCE(paid_at,created_at),1,10)=strftime('%Y-%m-%d','now','localtime')",[],|r|r.get(0))?;
-    let sale_revenue: Cents = conn.query_row("SELECT COALESCE(SUM(total),0) FROM orders WHERE status<>'void' AND substr(created_at,1,10)=strftime('%Y-%m-%d','now','localtime')",[],|r|r.get(0))?;
+    let repair_revenue: Cents = conn.query_row(
+        "SELECT COALESCE(SUM(final_fee),0) FROM repair_orders WHERE status='done' AND substr(COALESCE(paid_at,created_at),1,10)=?1",
+        [&today],
+        |x| x.get(0),
+    )?;
+    let repair_cost: Cents = conn.query_row(
+        "SELECT COALESCE(SUM(parts_cost),0) FROM repair_orders WHERE status='done' AND substr(COALESCE(paid_at,created_at),1,10)=?1",
+        [&today],
+        |x| x.get(0),
+    )?;
+    let sale_gross: Cents = conn.query_row(
+        "SELECT COALESCE(SUM(total),0) FROM orders WHERE status<>'void' AND substr(created_at,1,10)=?1",
+        [&today],
+        |x| x.get(0),
+    )?;
+    let sale_returns_today: Cents = conn.query_row(
+        "SELECT COALESCE(SUM(total_refund),0) FROM sales_returns WHERE substr(created_at,1,10)=?1",
+        [&today],
+        |x| x.get(0),
+    )?;
+    let sale_cost: Cents = conn.query_row(
+        "SELECT COALESCE(SUM((oi.qty*oi.unit_cost+50)/100),0) FROM order_items oi JOIN orders o ON o.id=oi.order_id WHERE o.status<>'void' AND substr(o.created_at,1,10)=?1",
+        [&today],
+        |x| x.get(0),
+    )?;
+    let return_cost: Cents = conn.query_row(
+        "SELECT COALESCE(SUM((sri.qty*sri.unit_cost+50)/100),0) FROM sales_return_items sri JOIN sales_returns sr ON sr.id=sri.return_id WHERE substr(sr.created_at,1,10)=?1",
+        [&today],
+        |x| x.get(0),
+    )?;
+    let sale_revenue = sale_gross - sale_returns_today;
+    r.repair_revenue = repair_revenue;
+    r.sale_revenue = sale_revenue;
     r.revenue = repair_revenue + sale_revenue;
-    r.cash_in=conn.query_row("SELECT COALESCE(SUM(CASE WHEN kind='refund' THEN -amount ELSE amount END),0) FROM payments WHERE substr(created_at,1,10)=strftime('%Y-%m-%d','now','localtime')",[],|r|r.get(0))?;
-    r.gross_profit = conn.query_row(
-        "SELECT COALESCE(SUM(final_fee-parts_cost),0) FROM repair_orders WHERE status='done'",
-        [],
-        |r| r.get(0),
+    r.repair_profit = repair_revenue - repair_cost;
+    r.sale_profit = sale_revenue - (sale_cost - return_cost);
+    r.gross_profit = r.repair_profit + r.sale_profit;
+    r.cash_in = conn.query_row(
+        "SELECT COALESCE(SUM(CASE WHEN kind='refund' THEN -amount ELSE amount END),0) FROM payments WHERE kind IN ('deposit','payment','credit_repay','refund') AND substr(created_at,1,10)=?1",
+        [&today],
+        |x| x.get(0),
     )?;
     r.stock_amount = conn.query_row(
         "SELECT COALESCE(SUM(total_amount),0) FROM inventory",
         [],
-        |r| r.get(0),
+        |x| x.get(0),
     )?;
-    r.repair_count = conn.query_row("SELECT COUNT(*) FROM repair_orders", [], |r| r.get(0))?;
+    r.repair_count = conn.query_row(
+        "SELECT COUNT(*) FROM repair_orders WHERE status='done' AND substr(COALESCE(paid_at,created_at),1,10)=?1",
+        [&today],
+        |x| x.get(0),
+    )?;
     r.sale_count = conn.query_row(
-        "SELECT COUNT(*) FROM orders WHERE status<>'void'",
-        [],
-        |r| r.get(0),
+        "SELECT COUNT(*) FROM orders WHERE status<>'void' AND substr(created_at,1,10)=?1",
+        [&today],
+        |x| x.get(0),
     )?;
     {
-        let mut s=conn.prepare("SELECT COALESCE(u.display_name,'未分配'),CAST(COALESCE(SUM(CASE WHEN qi.item_type='labor' THEN qi.qty*qi.unit_price ELSE 0 END),0)*COALESCE(u.commission_rate,0)/10000 AS INTEGER) FROM repair_orders r LEFT JOIN users u ON u.id=r.technician LEFT JOIN repair_quote_items qi ON qi.order_id=r.id WHERE r.status='done' GROUP BY r.technician")?;
-        for row in s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Cents>(1)?)))? {
-            r.commissions.push(row?);
+        let mut s = conn.prepare(
+            "SELECT COALESCE(u.display_name,'未分配'),
+                    COUNT(*),
+                    COALESCE(SUM((SELECT COALESCE(SUM(CASE WHEN qi.item_type='labor' THEN qi.qty*qi.unit_price ELSE 0 END),0) FROM repair_quote_items qi WHERE qi.order_id=r.id)),0),
+                    COALESCE(SUM(r.final_fee),0),
+                    COALESCE(SUM(r.final_fee-r.parts_cost),0),
+                    COALESCE(u.commission_rate,0)
+             FROM repair_orders r LEFT JOIN users u ON u.id=r.technician
+             WHERE r.status='done'
+             GROUP BY r.technician
+             ORDER BY COUNT(*) DESC",
+        )?;
+        for row in s.query_map([], |x| {
+            Ok((
+                x.get::<_, String>(0)?,
+                x.get::<_, i64>(1)?,
+                x.get::<_, Cents>(2)?,
+                x.get::<_, Cents>(3)?,
+                x.get::<_, Cents>(4)?,
+                x.get::<_, i64>(5)?,
+            ))
+        })? {
+            let (name, orders, labor_fee, revenue, profit, rate) = row?;
+            let commission = labor_fee * rate / 10000;
+            r.tech_perf.push(TechPerf {
+                name,
+                orders,
+                labor_fee,
+                revenue,
+                profit,
+                commission,
+            });
+        }
+    }
+    {
+        let mut s = conn.prepare(
+            "SELECT p.id,p.sku,p.name,p.category,COALESCE(i.qty,0),COALESCE(i.avg_cost,0),p.sale_price,p.min_qty,
+                    COALESCE((SELECT group_concat(m.brand||' '||m.name,' / ') FROM part_compat pc JOIN models m ON m.id=pc.model_id WHERE pc.part_id=p.id),''),COALESCE(p.brand,'')
+             FROM parts p LEFT JOIN inventory i ON i.part_id=p.id
+             WHERE p.active=1 AND COALESCE(i.qty,0)>0
+               AND NOT EXISTS (SELECT 1 FROM stock_moves sm WHERE sm.part_id=p.id AND sm.qty<0 AND sm.move_type LIKE 'OUT_%' AND substr(sm.created_at,1,10)>=date('now','localtime','-90 days'))
+             ORDER BY COALESCE(i.total_amount,0) DESC LIMIT 100",
+        )?;
+        for row in s.query_map([], |x| {
+            Ok(PartRow {
+                id: x.get(0)?,
+                sku: x.get(1)?,
+                name: x.get(2)?,
+                category: x.get(3)?,
+                brand: x.get(9)?,
+                qty: x.get(4)?,
+                avg_cost: x.get(5)?,
+                sale_price: x.get(6)?,
+                min_qty: x.get(7)?,
+                compat: x.get(8)?,
+                specification: String::new(),
+                cost_price: 0,
+                expiry_date: 0,
+                initial_stock: 0,
+                remarks: String::new(),
+                barcode: String::new(),
+            })
+        })? {
+            r.dead_stock.push(row?);
         }
     }
     Ok(r)
+}
+
+fn csv_field(v: &str) -> String {
+    if v.contains(',') || v.contains('"') || v.contains('\n') || v.contains('\r') {
+        format!("\"{}\"", v.replace('"', "\"\""))
+    } else {
+        v.to_string()
+    }
+}
+
+pub fn export_report_csv(pool: &SqlitePool, auth: &AuthContext) -> Result<String> {
+    auth.require(Permission::ReportAll)?;
+    let r = reports(pool, auth)?;
+    let settings = load_settings(pool)?;
+    let dir = crate::db::data_dir().join("exports");
+    std::fs::create_dir_all(&dir)?;
+    let name = format!(
+        "report_{}.csv",
+        chrono::Local::now().format("%Y%m%d_%H%M%S")
+    );
+    let path = dir.join(&name);
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(csv_field(&format!(
+        "门店,{}",
+        settings.store_name
+    )));
+    lines.push(csv_field(&format!(
+        "导出时间,{}",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+    )));
+    lines.push("指标,金额(分),金额(元)".to_string());
+    for (label, val) in [
+        ("今日营收", r.revenue),
+        ("维修收入", r.repair_revenue),
+        ("零售净收入", r.sale_revenue),
+        ("今日实收(现金)", r.cash_in),
+        ("今日毛利", r.gross_profit),
+        ("维修毛利", r.repair_profit),
+        ("零售毛利", r.sale_profit),
+        ("库存金额", r.stock_amount),
+    ] {
+        lines.push(format!("{},{},{:.2}", csv_field(label), val, val as f64 / 100.0));
+    }
+    lines.push(String::new());
+    lines.push("技师,完成工单数,工时费(分),工单收入(分),工单毛利(分),提成(分)".to_string());
+    for t in &r.tech_perf {
+        lines.push(format!(
+            "{},{},{},{},{},{}",
+            csv_field(&t.name),
+            t.orders,
+            t.labor_fee,
+            t.revenue,
+            t.profit,
+            t.commission
+        ));
+    }
+    lines.push(String::new());
+    lines.push("滞销配件(SKU),名称,当前库存,售价(分)".to_string());
+    for p in &r.dead_stock {
+        lines.push(format!(
+            "{},{},{},{}",
+            csv_field(&p.sku),
+            csv_field(&p.name),
+            p.qty,
+            p.sale_price
+        ));
+    }
+    let mut content = String::from("\u{feff}");
+    content.push_str(&lines.join("\r\n"));
+    std::fs::write(&path, content)?;
+    Ok(path.display().to_string())
 }
 
 pub fn backup_now(pool: &SqlitePool) -> Result<String> {
@@ -1202,4 +4124,66 @@ pub fn backup_now(pool: &SqlitePool) -> Result<String> {
         let _ = std::fs::remove_file(old.path());
     }
     Ok(name)
+}
+
+/// 迁移数据库到新的数据目录并写入配置文件，重启后生效。
+pub fn migrate_data_dir(pool: &SqlitePool, auth: &AuthContext, target: &str) -> Result<String> {
+    auth.require(Permission::Backup)?;
+    let raw = target.trim();
+    let dir = if raw.is_empty() {
+        crate::config::install_dir()
+    } else {
+        let p = std::path::PathBuf::from(raw);
+        if p.is_absolute() {
+            p
+        } else {
+            crate::config::install_dir().join(p)
+        }
+    };
+    let current = crate::db::data_dir();
+    ensure(dir != current, "新数据位置与当前位置相同")?;
+    std::fs::create_dir_all(&dir)?;
+    let db_file = dir.join("fixstock.db");
+    ensure(
+        !db_file.exists(),
+        "目标位置已存在数据库文件，请选择其他目录",
+    )?;
+    let conn = pool.get()?;
+    let sql = format!(
+        "VACUUM INTO '{}'",
+        db_file.to_string_lossy().replace('\'', "''")
+    );
+    conn.execute_batch(&sql)?;
+    let mut cfg = crate::config::AppConfig::load();
+    cfg.data_dir = Some(dir);
+    cfg.save()?;
+    Ok(format!(
+        "数据库已迁移到 {}，重启软件后生效",
+        db_file.display()
+    ))
+}
+
+/// 启动时若最近一次备份超过 24 小时则自动备份
+pub fn auto_backup_if_due(pool: &SqlitePool) -> Result<Option<String>> {
+    let dir = crate::db::data_dir().join("backups");
+    std::fs::create_dir_all(&dir)?;
+    let now = std::time::SystemTime::now();
+    let mut latest: Option<std::time::SystemTime> = None;
+    for entry in std::fs::read_dir(&dir)?.flatten() {
+        if entry.path().extension().map(|x| x == "db").unwrap_or(false) {
+            if let Ok(meta) = entry.metadata() {
+                if let Ok(modified) = meta.modified() {
+                    if latest.map(|t| modified > t).unwrap_or(true) {
+                        latest = Some(modified);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(t) = latest {
+        if now.duration_since(t).map(|d| d.as_secs() < 86_400).unwrap_or(false) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(backup_now(pool)?))
 }

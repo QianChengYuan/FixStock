@@ -1695,6 +1695,7 @@ version = "1.0.0"
 dependencies = [
  "argon2",
  "chrono",
+ "embed-resource",
  "gpui-kit",
  "r2d2",
  "r2d2_sqlite",
@@ -1704,6 +1705,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -6,22 +6,23 @@ use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::params;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 pub type SqlitePool = Pool<SqliteConnectionManager>;
 
+static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// 设置本次运行使用的数据目录（需在 init_pool 之前调用）。
+pub fn set_data_dir(dir: PathBuf) {
+    let _ = DATA_DIR.set(dir);
+}
+
+/// 数据目录：默认使用软件安装目录，可在设置中自定义（重启后生效）。
 pub fn data_dir() -> PathBuf {
-    #[cfg(target_os = "windows")]
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        return PathBuf::from(appdata).join("FixStock");
+    if let Some(dir) = DATA_DIR.get() {
+        return dir.clone();
     }
-    #[cfg(target_os = "macos")]
-    if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join("Library/Application Support/FixStock");
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join(".local/share/fixstock");
-    }
-    PathBuf::from("data")
+    crate::config::install_dir()
 }
 
 pub fn db_path() -> PathBuf {
@@ -51,6 +52,9 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../migrations/001_init.sql")),
     (2, include_str!("../migrations/002_indexes.sql")),
     (3, include_str!("../migrations/003_seed.sql")),
+    (4, include_str!("../migrations/004_design_extend.sql")),
+    (5, include_str!("../migrations/005_design_seed.sql")),
+    (6, include_str!("../migrations/006_part_sequence.sql")),
 ];
 
 fn run_migrations(pool: &SqlitePool) -> Result<()> {
@@ -77,7 +81,7 @@ fn run_migrations(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
-fn hash_password(password: &str) -> Result<String> {
+pub fn hash_password(password: &str) -> Result<String> {
     let salt = SaltString::generate(&mut OsRng);
     Argon2::default()
         .hash_password(password.as_bytes(), &salt)

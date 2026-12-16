@@ -78,7 +78,9 @@ pub fn apply_in(
         0
     };
     tx.execute(
-        "UPDATE inventory SET qty=?2, avg_cost=?3, total_amount=?4, updated_at=?5 WHERE part_id=?1",
+        "UPDATE inventory SET qty=?2, avg_cost=?3, total_amount=?4, updated_at=?5,
+         stock_status=CASE WHEN ?2 <= COALESCE((SELECT min_qty FROM parts WHERE id=?1),0) THEN 'alert' ELSE 'normal' END
+         WHERE part_id=?1",
         params![part_id, new_qty, new_avg, new_amount, now_str()],
     )?;
     insert_move(
@@ -109,7 +111,9 @@ pub fn apply_out(
     let new_amount = old_amount - cost;
     ensure(new_amount >= 0, "库存金额异常")?;
     tx.execute(
-        "UPDATE inventory SET qty=?2, total_amount=?3, updated_at=?4 WHERE part_id=?1",
+        "UPDATE inventory SET qty=?2, total_amount=?3, updated_at=?4,
+         stock_status=CASE WHEN ?2 <= COALESCE((SELECT min_qty FROM parts WHERE id=?1),0) THEN 'alert' ELSE 'normal' END
+         WHERE part_id=?1",
         params![part_id, old_qty - qty, new_amount, now_str()],
     )?;
     let move_id = insert_move(
@@ -139,7 +143,9 @@ pub fn apply_out_at_cost(
     let new_amount = old_amount - cost;
     ensure(new_amount >= 0, "库存金额不足，无法按原进价退货")?;
     tx.execute(
-        "UPDATE inventory SET qty=?2, total_amount=?3, updated_at=?4 WHERE part_id=?1",
+        "UPDATE inventory SET qty=?2, total_amount=?3, updated_at=?4,
+         stock_status=CASE WHEN ?2 <= COALESCE((SELECT min_qty FROM parts WHERE id=?1),0) THEN 'alert' ELSE 'normal' END
+         WHERE part_id=?1",
         params![part_id, old_qty - qty, new_amount, now_str()],
     )?;
     insert_move(
@@ -148,23 +154,35 @@ pub fn apply_out_at_cost(
 }
 
 pub fn reverse_move(tx: &Transaction, move_id: &str, operator: &str) -> Result<()> {
-    let (part_id, qty, unit_cost, amount, ref_type, ref_id): (String, i64, Cost4, Cents, String, String) = tx.query_row(
-        "SELECT part_id, qty, unit_cost, amount, COALESCE(ref_type,''), COALESCE(ref_id,'') FROM stock_moves WHERE id=?1",
+    let (part_id, qty, unit_cost, amount, ref_type, ref_id, move_type): (String, i64, Cost4, Cents, String, String, String) = tx.query_row(
+        "SELECT part_id, qty, unit_cost, amount, COALESCE(ref_type,''), COALESCE(ref_id,''), move_type FROM stock_moves WHERE id=?1",
         [move_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
     )?;
+    ensure(move_type != "REVERSE", "冲销流水不可再次冲销")?;
+    let reversed: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM stock_moves WHERE reversal_of=?1)",
+        [move_id],
+        |r| r.get(0),
+    )?;
+    ensure(!reversed, "该流水已冲销")?;
+    let (old_qty, _avg4, old_amount) = load_inventory(tx, &part_id)?;
+    let new_qty = old_qty - qty;
+    let new_amount = old_amount - amount;
+    ensure(new_qty >= 0, "冲销后库存数量不能为负")?;
+    ensure(new_amount >= 0, "冲销后库存金额不能为负")?;
     let id = new_id();
     tx.execute(
         "INSERT INTO stock_moves(id, part_id, move_type, qty, unit_cost, amount, ref_type, ref_id, reversal_of, note, operator, created_at)
          VALUES(?1,?2,'REVERSE',?3,?4,?5,?6,?7,?8,'冲销',?9,?10)",
         params![id, part_id, -qty, unit_cost, -amount, ref_type, ref_id, move_id, operator, now_str()],
     )?;
-    let (old_qty, avg4, old_amount) = load_inventory(tx, &part_id)?;
     tx.execute(
-        "UPDATE inventory SET qty=?2, total_amount=?3, updated_at=?4 WHERE part_id=?1",
-        params![part_id, old_qty - qty, old_amount - amount, now_str()],
+        "UPDATE inventory SET qty=?2, total_amount=?3, updated_at=?4,
+         stock_status=CASE WHEN ?2 <= COALESCE((SELECT min_qty FROM parts WHERE id=?1),0) THEN 'alert' ELSE 'normal' END
+         WHERE part_id=?1",
+        params![part_id, new_qty, new_amount, now_str()],
     )?;
-    let _ = avg4;
     Ok(())
 }
 
@@ -222,6 +240,10 @@ pub fn set_status(
     tx.execute(
         "INSERT INTO repair_logs(id,order_id,from_status,to_status,operator,note,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
         params![new_id(), order_id, from.as_str(), to.as_str(), operator, note, now_str()],
+    )?;
+    tx.execute(
+        "INSERT INTO audit_logs(id,user_id,action,entity,entity_id,detail,created_at) VALUES(?1,?2,'repair_status','repair_orders',?3,?4,?5)",
+        params![new_id(), operator, order_id, format!("{} → {} {}", from.as_str(), to.as_str(), note), now_str()],
     )?;
     Ok(())
 }

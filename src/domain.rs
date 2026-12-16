@@ -80,6 +80,7 @@ pub enum Permission {
     ReportDay,
     ReportOwn,
     ReportStock,
+    ManageSettings,
 }
 
 #[derive(Clone, Debug)]
@@ -213,6 +214,8 @@ pub enum MoveType {
     InPurchase,
     InRepairReturn,
     InSaleReturn,
+    InRecycle,
+    Opening,
     OutReturn,
     OutRepair,
     OutSale,
@@ -226,6 +229,8 @@ impl MoveType {
             Self::InPurchase => "IN_PURCHASE",
             Self::InRepairReturn => "IN_REPAIR_RETURN",
             Self::InSaleReturn => "IN_SALE_RETURN",
+            Self::InRecycle => "IN_RECYCLE",
+            Self::Opening => "IN_OPENING",
             Self::OutReturn => "OUT_RETURN",
             Self::OutRepair => "OUT_REPAIR",
             Self::OutSale => "OUT_SALE",
@@ -312,6 +317,11 @@ pub struct CustomerRow {
     pub name: String,
     pub phone: String,
     pub note: String,
+    pub category: String,
+    pub level: String,
+    pub contact_person: String,
+    pub email: String,
+    pub address: String,
 }
 #[derive(Clone, Debug)]
 pub struct PartRow {
@@ -319,11 +329,18 @@ pub struct PartRow {
     pub sku: String,
     pub name: String,
     pub category: String,
+    pub brand: String,
     pub qty: i64,
     pub avg_cost: Cost4,
     pub sale_price: Cents,
     pub min_qty: i64,
     pub compat: String,
+    pub specification: String,
+    pub cost_price: Cents,
+    pub expiry_date: i64,
+    pub initial_stock: i64,
+    pub remarks: String,
+    pub barcode: String,
 }
 #[derive(Clone, Debug)]
 pub struct RepairRow {
@@ -349,9 +366,128 @@ pub struct RepairDetail {
     pub final_fee: Cents,
     pub parts_cost: Cents,
     pub deposit: Cents,
-    pub quote: Vec<(String, i64, Cents)>,
+    pub paid: Cents,
+    pub quote: Vec<(String, i64, Cents, Option<String>, bool)>,
     pub usages: Vec<(String, i64, Cents, ChargeType)>,
+    pub usage_ids: Vec<String>,
+    pub usage_details: Vec<PartUsageRow>,
+    pub payments: Vec<PaymentRow>,
+    pub warranty_end: Option<String>,
     pub logs: Vec<(String, String, String)>,
+}
+#[derive(Clone, Debug)]
+pub struct PartUsageRow {
+    pub id: String,
+    pub part_id: Option<String>,
+    pub name: String,
+    pub qty: i64,
+    pub returned_qty: i64,
+    pub cost: Cents,
+    pub charge_type: ChargeType,
+}
+#[derive(Clone, Debug)]
+pub struct PaymentRow {
+    pub kind: String,
+    pub method: String,
+    pub amount: Cents,
+    pub operator: String,
+    pub note: String,
+    pub created_at: String,
+}
+#[derive(Clone, Debug)]
+pub struct UserRow {
+    pub id: String,
+    pub username: String,
+    pub display_name: String,
+    pub role: Role,
+    pub commission_rate: i64,
+    pub active: bool,
+    pub created_at: String,
+    pub email: String,
+    pub phone: String,
+    pub entry_time: String,
+}
+#[derive(Clone, Debug)]
+pub struct UserDraft {
+    pub username: String,
+    pub display_name: String,
+    pub password: String,
+    pub role: Role,
+    pub commission_rate: i64,
+    pub active: bool,
+    pub email: String,
+    pub phone: String,
+}
+#[derive(Clone, Debug)]
+pub struct StoreSettings {
+    pub store_name: String,
+    pub warranty_days: i64,
+    pub warranty_terms: String,
+}
+impl Default for StoreSettings {
+    fn default() -> Self {
+        Self {
+            store_name: "FixStock 手机维修".into(),
+            warranty_days: 90,
+            warranty_terms: "保修 90 天".into(),
+        }
+    }
+}
+#[derive(Clone, Debug)]
+pub struct StockMoveRow {
+    pub id: String,
+    pub part_id: String,
+    pub part_name: String,
+    pub sku: String,
+    pub move_type: String,
+    pub qty: i64,
+    pub unit_cost: Cost4,
+    pub amount: Cents,
+    pub ref_type: String,
+    pub ref_id: String,
+    pub reversal_of: String,
+    pub note: String,
+    pub operator: String,
+    pub created_at: String,
+}
+#[derive(Clone, Debug)]
+pub struct StocktakeRow {
+    pub id: String,
+    pub stocktake_no: String,
+    pub status: String,
+    pub created_at: String,
+    pub confirmed_at: String,
+    pub item_count: i64,
+}
+#[derive(Clone, Debug)]
+pub struct StocktakeItemRow {
+    pub part_id: String,
+    pub sku: String,
+    pub name: String,
+    pub system_qty: i64,
+    pub actual_qty: i64,
+    pub diff: i64,
+    pub current_qty: i64,
+}
+#[derive(Clone, Debug)]
+pub struct SupplierRow {
+    pub id: String,
+    pub name: String,
+    pub phone: String,
+    pub contact_person: String,
+    pub category: String,
+    pub address: String,
+    pub note: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct SupplierDraft {
+    pub name: String,
+    pub phone: String,
+    pub contact_person: String,
+    pub category: String,
+    pub address: String,
+    pub note: String,
 }
 #[derive(Clone, Debug)]
 pub struct PurchaseRow {
@@ -363,6 +499,30 @@ pub struct PurchaseRow {
     pub created_at: String,
 }
 #[derive(Clone, Debug)]
+pub struct PurchaseDetail {
+    pub id: String,
+    pub order_no: String,
+    pub supplier: String,
+    pub status: String,
+    pub total: Cents,
+    pub paid: Cents,
+    pub note: String,
+    pub created_at: String,
+    pub received_at: String,
+    pub items: Vec<PurchaseItemRow>,
+}
+#[derive(Clone, Debug)]
+pub struct PurchaseItemRow {
+    pub id: String,
+    pub part_id: String,
+    pub sku: String,
+    pub name: String,
+    pub qty: i64,
+    pub received_qty: i64,
+    pub returned_qty: i64,
+    pub unit_cost: Cents,
+}
+#[derive(Clone, Debug)]
 pub struct SaleRow {
     pub id: String,
     pub order_no: String,
@@ -371,6 +531,29 @@ pub struct SaleRow {
     pub paid: Cents,
     pub status: String,
     pub created_at: String,
+}
+#[derive(Clone, Debug)]
+pub struct SaleDetail {
+    pub id: String,
+    pub order_no: String,
+    pub customer: String,
+    pub total: Cents,
+    pub discount: Cents,
+    pub paid: Cents,
+    pub status: String,
+    pub created_at: String,
+    pub items: Vec<SaleItemRow>,
+    pub payments: Vec<PaymentRow>,
+}
+#[derive(Clone, Debug)]
+pub struct SaleItemRow {
+    pub id: String,
+    pub part_id: String,
+    pub name: String,
+    pub qty: i64,
+    pub returned_qty: i64,
+    pub unit_price: Cents,
+    pub unit_cost: Cost4,
 }
 #[derive(Clone, Debug, Default)]
 pub struct DashboardData {
@@ -383,25 +566,100 @@ pub struct DashboardData {
     pub low_stock: Vec<PartRow>,
 }
 #[derive(Clone, Debug, Default)]
+pub struct TechPerf {
+    pub name: String,
+    pub orders: i64,
+    pub labor_fee: Cents,
+    pub revenue: Cents,
+    pub profit: Cents,
+    pub commission: Cents,
+}
+#[derive(Clone, Debug, Default)]
 pub struct ReportData {
     pub revenue: Cents,
     pub cash_in: Cents,
     pub gross_profit: Cents,
     pub stock_amount: Cents,
+    pub repair_revenue: Cents,
+    pub sale_revenue: Cents,
+    pub repair_profit: Cents,
+    pub sale_profit: Cents,
     pub repair_count: i64,
     pub sale_count: i64,
-    pub commissions: Vec<(String, Cents)>,
+    pub tech_perf: Vec<TechPerf>,
+    pub dead_stock: Vec<PartRow>,
 }
 
 #[derive(Clone, Debug)]
 pub struct PartDraft {
     pub sku: String,
+    pub barcode: String,
     pub name: String,
     pub category: String,
     pub brand: String,
     pub sale_price: Cents,
     pub min_qty: i64,
     pub compat_models: Vec<String>,
+    pub cost_price: Cents,
+    pub specification: String,
+    pub initial_stock: i64,
+    pub expiry_date: i64,
+    pub remarks: String,
+}
+#[derive(Clone, Debug)]
+pub struct CustomerDraft {
+    pub name: String,
+    pub phone: String,
+    pub note: String,
+    pub category: String,
+    pub level: String,
+    pub contact_person: String,
+    pub email: String,
+    pub address: String,
+}
+#[derive(Clone, Debug)]
+pub struct IncomeExpenseRow {
+    pub id: String,
+    pub occurred_at: String,
+    pub kind: String,
+    pub item_name: String,
+    pub store_name: String,
+    pub method_name: String,
+    pub amount: Cents,
+    pub operator: String,
+    pub remarks: String,
+}
+#[derive(Clone, Debug)]
+pub struct RecycleRow {
+    pub id: String,
+    pub recycle_no: String,
+    pub customer: String,
+    pub serial_number: String,
+    pub part_name: String,
+    pub quantity: i64,
+    pub price: Cents,
+    pub recycler: String,
+    pub recycle_time: String,
+    pub remarks: String,
+}
+#[derive(Clone, Debug, Default)]
+pub struct Dictionaries {
+    pub customer_categories: Vec<(String, String)>,
+    pub customer_levels: Vec<(String, String)>,
+    pub supplier_categories: Vec<(String, String)>,
+    pub stores: Vec<(String, String)>,
+    pub warehouses: Vec<(String, String)>,
+    pub payment_methods: Vec<(String, String)>,
+    pub product_categories: Vec<(String, String)>,
+    pub product_brands: Vec<(String, String)>,
+    pub product_models: Vec<(String, String)>,
+    pub product_specifications: Vec<(String, String)>,
+    pub repair_project_categories: Vec<(String, String)>,
+    pub repair_projects: Vec<(String, String, Cents)>,
+    pub repair_progresses: Vec<(String, String)>,
+    pub income_expense_items: Vec<(String, String, String)>,
+    pub notification_templates: Vec<(String, String, String)>,
+    pub operation_logs: Vec<(String, String, String, String)>,
 }
 #[derive(Clone, Debug)]
 pub struct RepairDraft {
@@ -413,6 +671,7 @@ pub struct RepairDraft {
 }
 #[derive(Clone, Debug)]
 pub struct QuoteItem {
+    pub part_id: Option<String>,
     pub name: String,
     pub qty: i64,
     pub unit_price: Cents,
