@@ -1,0 +1,31 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release
+        run: cargo build --release --locked
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp target/release/fixstock.exe dist/FixStock.exe
+          sha256sum dist/FixStock.exe > dist/FixStock.exe.sha256
+          cat dist/FixStock.exe.sha256
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/FixStock.exe dist/FixStock.exe.sha256 --title "FixStock $GITHUB_REF_NAME" --generate-notes
