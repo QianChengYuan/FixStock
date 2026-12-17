@@ -29,7 +29,7 @@ impl App {
             )
             .child(
                 Button::new("dash-filter")
-                    .ghost()
+                    .secondary()
                     .label("新单筛选")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.page = Page::Repairs;
@@ -47,10 +47,16 @@ impl App {
 
         // kanban
         let mut kanban = v_flex().gap(px(8.));
-        let titles = ["待检测", "维修中", "待取机", "已完结"];
-        let tones = [p.muted, p.primary, p.warning, p.success];
+        // 看板列色与工单胶囊共用同一套语义：待处理灰、维修中蓝、待取机绿、已完结绿。
+        let columns_meta = [
+            ("待检测", Tone::Neutral),
+            ("维修中", Tone::Info),
+            ("待取机", Tone::Success),
+            ("已完结", Tone::Success),
+        ];
+        let tones = columns_meta.map(|(_, tone)| p.tone(tone));
         let mut columns = h_flex().w_full().gap(px(10.));
-        for (col, title) in titles.iter().enumerate() {
+        for (col, (title, _)) in columns_meta.iter().enumerate() {
             let mut cell = v_flex().flex_1().min_w(px(0.)).gap(px(6.));
             cell = cell.child(pill(&p, title, tones[col]));
             let items: Vec<_> = self
@@ -77,26 +83,26 @@ impl App {
                             h_flex()
                                 .items_center()
                                 .gap(px(6.))
-                                .child(Label::new("▤").text_size(px(12.)).text_color(p.primary))
+                                .child(Label::new("▤").text_size(px(TEXT_AUX)).text_color(p.primary))
                                 .child(Label::new("●").text_size(px(9.)).text_color(tones[col])),
                         )
                         .child(
                             Label::new(r.device.clone())
-                                .text_size(px(12.))
+                                .text_size(px(TEXT_AUX))
                                 .text_color(p.text)
                                 .w_full()
                                 .truncate(),
                         )
                         .child(
                             Label::new(r.customer_name.clone())
-                                .text_size(px(11.))
+                                .text_size(px(TEXT_MICRO))
                                 .text_color(p.muted)
                                 .w_full()
                                 .truncate(),
                         )
                         .child(
                             Label::new(r.order_no.clone())
-                                .text_size(px(10.))
+                                .text_size(px(TEXT_MICRO))
                                 .text_color(p.muted)
                                 .w_full()
                                 .truncate(),
@@ -110,7 +116,7 @@ impl App {
         // parts glance table
         let mut part_rows = self.data.parts.clone();
         part_rows.sort_by_key(|part| (part.qty > part.min_qty, part.qty));
-        let mut glance = v_flex().gap(px(6.));
+        let mut glance = v_flex().w_full().gap(px(6.));
         glance = glance.child(table_header(
             &p,
             &["配件名称", "适用机型", "库存", "在途", "状态"],
@@ -149,7 +155,7 @@ impl App {
                     .gap(px(16.))
                     .items_start()
                     .child(div().flex_1().min_w(px(0.)).child(panel(&p, "维修工单进度", kanban)))
-                    .child(div().w(px(380.)).flex_shrink_0().child(panel(&p, "配件进销存", table_scroll(glance)))),
+                    .child(div().w(px(380.)).flex_shrink_0().child(panel(&p, "配件进销存", glance))),
             )
             .child(
                 h_flex()

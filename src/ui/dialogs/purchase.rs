@@ -79,11 +79,11 @@ impl App {
                 .w_full()
                 .items_center()
                 .gap(px(10.))
-                .child(Label::new("供应商").text_size(px(12.)).text_color(p.muted).w(px(70.)))
+                .child(Label::new("供应商").text_size(px(TEXT_AUX)).text_color(p.muted).w(px(70.)))
                 .child(div().flex_1().min_w(px(0.)).child(self.input_el("supplier")))
                 .child(
-                    Button::new("pur-supplier-search")
-                        .ghost()
+                Button::new("pur-supplier-search")
+                        .secondary()
                         .label("查找")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.purchase.show_purchase_picker = false;
@@ -127,7 +127,7 @@ impl App {
                 .items_center()
                 .gap(px(6.))
                 .flex_wrap()
-                .child(Label::new("常用").text_size(px(11.)).text_color(p.muted));
+                .child(Label::new("常用").text_size(px(TEXT_MICRO)).text_color(p.muted));
             for name in known.into_iter().take(8) {
                 let picked = name.clone();
                 chips = chips.child(
@@ -146,7 +146,7 @@ impl App {
                                 cx.notify();
                             }),
                         )
-                        .child(Label::new(name).text_size(px(11.)).text_color(p.muted)),
+                        .child(Label::new(name).text_size(px(TEXT_MICRO)).text_color(p.muted)),
                 );
             }
             supplier_block = supplier_block.child(chips);
@@ -161,7 +161,7 @@ impl App {
                 .gap(px(8.))
                 .child(
                     Label::new(format!("采购明细（{} 项）", self.purchase.purchase_lines.len()))
-                        .text_size(px(13.))
+                        .text_size(px(TEXT_BODY))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text),
                 )
@@ -206,10 +206,10 @@ impl App {
                             .w_full()
                             .items_center()
                             .gap(px(4.))
-                            .child(Label::new("尚未添加配件").text_size(px(13.)).text_color(p.text))
+                            .child(Label::new("尚未添加配件").text_size(px(TEXT_BODY)).text_color(p.text))
                             .child(
                                 Label::new("点击右上角「＋ 添加配件」从配件库搜索选择，可一次选择多个配件")
-                                    .text_size(px(11.))
+                                    .text_size(px(TEXT_MICRO))
                                     .text_color(p.muted),
                             ),
                     ),
@@ -250,13 +250,13 @@ impl App {
                                     .gap(px(2.))
                                     .child(
                                         Label::new(name)
-                                            .text_size(px(12.))
+                                            .text_size(px(TEXT_AUX))
                                             .text_color(p.text)
                                             .truncate(),
                                     )
                                     .child(
                                         Label::new(format!("{} · {}", sku, cat))
-                                            .text_size(px(10.))
+                                            .text_size(px(TEXT_MICRO))
                                             .text_color(p.muted)
                                             .truncate(),
                                     ),
@@ -267,7 +267,7 @@ impl App {
                         .child(
                             div().w(px(86.)).flex_shrink_0().child(
                                 Label::new(fmt_money(sub))
-                                    .text_size(px(12.))
+                                    .text_size(px(TEXT_AUX))
                                     .text_color(p.text),
                             ),
                         )
@@ -298,12 +298,12 @@ impl App {
                     .pt(px(4.))
                     .child(
                         Label::new(format!("共 {} 项", self.purchase.purchase_lines.len()))
-                            .text_size(px(12.))
+                            .text_size(px(TEXT_AUX))
                             .text_color(p.muted),
                     )
                     .child(
                         Label::new("预计采购金额")
-                            .text_size(px(12.))
+                            .text_size(px(TEXT_AUX))
                             .text_color(p.muted),
                     )
                     .child(
@@ -322,13 +322,13 @@ impl App {
             .gap(px(8.))
             .child(
                 Label::new(format!("共 {} 项 · 预计 {}", item_count, fmt_money(total_cents)))
-                    .text_size(px(12.))
+                    .text_size(px(TEXT_AUX))
                     .text_color(p.muted),
             )
             .child(div().flex_1())
             .child(
                 Button::new("pur-cancel")
-                    .ghost()
+                    .secondary()
                     .label("取消")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.purchase.show_purchase = false;
@@ -343,13 +343,13 @@ impl App {
                     .label("保存采购单")
                     .on_click(cx.listener(|this, _, window, cx| {
                         if this.purchase.purchase_lines.is_empty() {
-                            this.toast.message = Some("请先添加采购明细".into());
+                            this.toast.error("请先添加采购明细");
                             cx.notify();
                             return;
                         }
                         let supplier = this.text("supplier", cx).trim().to_string();
                         if supplier.is_empty() {
-                            this.toast.message = Some("请填写供应商名称".into());
+                            this.toast.error("请填写供应商名称");
                             cx.notify();
                             return;
                         }
@@ -361,18 +361,18 @@ impl App {
                                 .parse()
                                 .unwrap_or(0);
                             if qty <= 0 {
-                                this.toast.message = Some(format!("第 {} 行数量必须大于 0", idx + 1));
+                                this.toast.error(format!("第 {} 行数量必须大于 0", idx + 1));
                                 cx.notify();
                                 return;
                             }
                             let cost_s = this.text(&format!("pur_cost_{}", row.line_id), cx);
                             let Some(unit_cost) = parse_money_cents(&cost_s) else {
-                                this.toast.message = Some(format!("第 {} 行采购单价格式不正确", idx + 1));
+                                this.toast.error(format!("第 {} 行采购单价格式不正确", idx + 1));
                                 cx.notify();
                                 return;
                             };
                             if unit_cost < 0 {
-                                this.toast.message = Some(format!("第 {} 行采购单价不能为负", idx + 1));
+                                this.toast.error(format!("第 {} 行采购单价不能为负", idx + 1));
                                 cx.notify();
                                 return;
                             }
@@ -430,7 +430,7 @@ impl App {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .bg(rgb(0x0f172a).alpha(0.35))
+                .bg(p.overlay_soft)
                         .child(picker),
                 )
                 .into_any_element()
@@ -501,7 +501,7 @@ impl App {
                     .child(
                         div().w(px(14.)).child(
                             Label::new(if selected { "✓" } else { "○" })
-                                .text_size(px(12.))
+                                .text_size(px(TEXT_AUX))
                                 .text_color(if selected { p.primary } else { p.muted }),
                         ),
                     )
@@ -512,13 +512,13 @@ impl App {
                             .gap(px(2.))
                             .child(
                                 Label::new(sup.name.clone())
-                                    .text_size(px(12.))
+                                    .text_size(px(TEXT_AUX))
                                     .text_color(if selected { p.primary } else { p.text })
                                     .truncate(),
                             )
                             .child(
                                 Label::new(sub_line)
-                                    .text_size(px(10.))
+                                    .text_size(px(TEXT_MICRO))
                                     .text_color(p.muted)
                                     .truncate(),
                             ),
@@ -529,7 +529,7 @@ impl App {
             list = list.child(
                 div().px(px(10.)).py(px(14.)).child(
                     Label::new("暂无匹配供应商，可直接在输入框填写新供应商名称")
-                        .text_size(px(12.))
+                        .text_size(px(TEXT_AUX))
                         .text_color(p.muted),
                 ),
             );
@@ -542,13 +542,13 @@ impl App {
                     .gap(px(4.))
                     .child(
                         Label::new("选择供应商")
-                            .text_size(px(18.))
+                            .text_size(px(TEXT_MODAL_TITLE))
                             .font_weight(FontWeight::BOLD)
                             .text_color(p.text),
                     )
                     .child(
                         Label::new("按名称、电话或联系人搜索，点击即可选用")
-                            .text_size(px(12.))
+                            .text_size(px(TEXT_AUX))
                             .text_color(p.muted),
                     ),
             )
@@ -568,30 +568,20 @@ impl App {
             .gap(px(8.))
             .child(
                 Label::new(format!("共 {} 家供应商", self.data.suppliers.len()))
-                    .text_size(px(12.))
+                    .text_size(px(TEXT_AUX))
                     .text_color(p.muted),
             )
             .child(div().flex_1())
             .child(
-                Button::new("supplier-picker-done")
-                    .ghost()
+                    Button::new("supplier-picker-done")
+                        .secondary()
                     .label("关闭")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.partner.show_supplier_picker = false;
                         cx.notify();
                     })),
             );
-        v_flex()
-            .w_full()
-            .max_w(px(520.))
-            .max_h(px(600.))
-            .rounded(px(18.))
-            .bg(p.surface)
-            .border_1()
-            .border_color(p.border)
-            .shadow_lg()
-            .p(px(22.))
-            .gap(px(14.))
+        dialog_card(&p, 520., 600.)
             .child(header)
             .child(div().w_full().child(self.input_el("pur_sup_kw")))
             .child(
@@ -665,7 +655,7 @@ impl App {
                 .child(
                     div().w(px(14.)).child(
                         Label::new(if already { "✓" } else { "＋" })
-                            .text_size(px(12.))
+                            .text_size(px(TEXT_AUX))
                             .text_color(if already { p.primary } else { p.muted }),
                     ),
                 )
@@ -676,20 +666,20 @@ impl App {
                         .gap(px(2.))
                         .child(
                             Label::new(part.name.clone())
-                                .text_size(px(12.))
+                                .text_size(px(TEXT_AUX))
                                 .text_color(if already { p.muted } else { p.text })
                                 .truncate(),
                         )
                         .child(
                             Label::new(sub_line)
-                                .text_size(px(10.))
+                                .text_size(px(TEXT_MICRO))
                                 .text_color(p.muted)
                                 .truncate(),
                         ),
                 )
                 .child(
                     Label::new(format!("¥{:.2}", display_cost))
-                        .text_size(px(12.))
+                        .text_size(px(TEXT_AUX))
                         .text_color(p.muted),
                 )
                 .child(pill(&p, tag, tone));
@@ -708,7 +698,7 @@ impl App {
             list = list.child(
                 div().px(px(10.)).py(px(14.)).child(
                     Label::new("暂无匹配配件，可先到「配件库存」新增配件档案")
-                        .text_size(px(12.))
+                        .text_size(px(TEXT_AUX))
                         .text_color(p.muted),
                 ),
             );
@@ -721,13 +711,13 @@ impl App {
                     .gap(px(4.))
                     .child(
                         Label::new("添加采购配件")
-                            .text_size(px(18.))
+                            .text_size(px(TEXT_MODAL_TITLE))
                             .font_weight(FontWeight::BOLD)
                             .text_color(p.text),
                     )
                     .child(
                         Label::new("搜索并点击配件加入采购明细，可连续添加多个")
-                            .text_size(px(12.))
+                            .text_size(px(TEXT_AUX))
                             .text_color(p.muted),
                     ),
             )
@@ -747,7 +737,7 @@ impl App {
             .gap(px(8.))
             .child(
                 Label::new(format!("已添加 {} 项", self.purchase.purchase_lines.len()))
-                    .text_size(px(12.))
+                    .text_size(px(TEXT_AUX))
                     .text_color(p.muted),
             )
             .child(div().flex_1())
@@ -760,17 +750,7 @@ impl App {
                         cx.notify();
                     })),
             );
-        v_flex()
-            .w_full()
-            .max_w(px(560.))
-            .max_h(px(600.))
-            .rounded(px(18.))
-            .bg(p.surface)
-            .border_1()
-            .border_color(p.border)
-            .shadow_lg()
-            .p(px(22.))
-            .gap(px(14.))
+        dialog_card(&p, 560., 600.)
             .child(header)
             .child(div().w_full().child(self.input_el("pur_pick_kw")))
             .child(

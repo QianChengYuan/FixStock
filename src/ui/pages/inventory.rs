@@ -2,7 +2,6 @@ use crate::task::Task;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::{h_flex, v_flex, Sizable};
-use gpui_kit::InteractiveElement;
 
 use crate::ui::*;
 use crate::ui::App;
@@ -40,7 +39,7 @@ impl App {
             )
             .child(
                 Button::new("inv-moves")
-                    .ghost()
+                    .secondary()
                     .label("库存流水")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.inventory.show_moves = true;
@@ -55,7 +54,7 @@ impl App {
             )
             .child(
                 Button::new("inv-stocktake")
-                    .ghost()
+                    .secondary()
                     .label("库存盘点")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.inputs.retain(|k, _| !k.starts_with("stk_"));
@@ -72,7 +71,7 @@ impl App {
             )
             .child(
                 Button::new("inv-adjust")
-                    .ghost()
+                    .secondary()
                     .label("调整/报废")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.inventory.adjust_part = 0;
@@ -85,10 +84,10 @@ impl App {
             )
             .child(
                 Button::new("inv-out")
-                    .ghost()
+                    .secondary()
                     .label("出库登记")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.toast.message = Some("出库请在维修工单中领料，或到销售开单登记".into());
+            this.toast.warning("出库请在维修工单中领料，或到销售开单登记");
                         cx.notify();
                     })),
             );
@@ -120,36 +119,21 @@ impl App {
             .flex_wrap();
         for (idx, label) in cats.iter().enumerate() {
             let i = idx;
-            let label = label.clone();
             let active = self.inventory.inventory_tab == idx;
-            tabs_box = tabs_box.child(
-                div()
-                    .px(px(12.))
-                    .py(px(6.))
-                    .rounded_full()
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    .bg(if active { p.primary } else { Hsla::transparent_black() })
-                    .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                        this.inventory.inventory_tab = i;
-                        cx.notify();
-                    }))
-                    .child(
-                        Label::new(label)
-                            .text_size(px(12.))
-                            .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                            .text_color(if active { color(0xffffff) } else { p.muted }),
-                    ),
-            );
+            tabs_box = tabs_box.child(tonal_chip(&p, label, active, cx.listener(move |this, _, _, cx| {
+                this.inventory.inventory_tab = i;
+                cx.notify();
+            })));
         }
         let cat_row = h_flex()
             .w_full()
             .items_center()
             .gap(px(8.))
             .child(tabs_box)
-            .child(div().w(px(160.)).flex_shrink_0().child(self.input_el("part_kw")));
+            .child(div().w(px(220.)).flex_shrink_0().child(self.input_el("part_kw")));
 
         let keyword = self.text("part_kw", cx);
+        let needle = keyword.trim().to_lowercase();
         let mut table = v_flex().gap(px(2.));
         table = table.child(table_header(
             &p,
@@ -161,10 +145,18 @@ impl App {
             .iter()
             .filter(|x| Self::part_in_category(x, &categories, self.inventory.inventory_tab))
             .filter(|x| {
-                keyword.is_empty()
-                    || x.name.contains(&keyword)
-                    || x.sku.contains(&keyword)
-                    || x.barcode.contains(&keyword)
+                needle.is_empty()
+                    || [
+                        x.name.as_str(),
+                        x.sku.as_str(),
+                        x.barcode.as_str(),
+                        x.compat.as_str(),
+                        x.brand.as_str(),
+                        x.specification.as_str(),
+                        x.category.as_str(),
+                    ]
+                    .iter()
+                    .any(|value| value.to_lowercase().contains(&needle))
             })
         {
             shown += 1;
@@ -248,7 +240,7 @@ impl App {
                     .child(div().flex_shrink_0().w(px(6.)).h(px(6.)).rounded_full().bg(p.warning))
                     .child(
                         Label::new(part.name.clone())
-                            .text_size(px(12.))
+                            .text_size(px(TEXT_AUX))
                             .text_color(p.text)
                             .flex_1()
                             .min_w(px(0.))
@@ -256,17 +248,17 @@ impl App {
                     )
                     .child(
                         Label::new(format!("{} / {}", part.qty, part.min_qty))
-                            .text_size(px(11.))
+                            .text_size(px(TEXT_MICRO))
                             .text_color(p.warning),
                     ),
             );
         }
         if low.is_empty() {
-            warn = warn.child(Label::new("库存水位正常").text_size(px(12.)).text_color(p.success));
+            warn = warn.child(Label::new("库存水位正常").text_size(px(TEXT_AUX)).text_color(p.success));
         }
         warn = warn.child(
             Button::new("go-purchase")
-                .ghost()
+                .secondary()
                 .label("前往补货")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.page = Page::Purchase;
@@ -284,7 +276,7 @@ impl App {
                     .child(div().flex_shrink_0().w(px(6.)).h(px(6.)).rounded_full().bg(p.success))
                     .child(
                         Label::new(format!("销售单 {}  {}", sale.order_no, fmt_money(sale.total)))
-                            .text_size(px(11.))
+                            .text_size(px(TEXT_MICRO))
                             .text_color(p.text)
                             .flex_1()
                             .min_w(px(0.))
@@ -301,7 +293,7 @@ impl App {
                     .child(div().flex_shrink_0().w(px(6.)).h(px(6.)).rounded_full().bg(p.primary))
                     .child(
                         Label::new(format!("工单 {}  {}", repair.order_no, repair.status.label()))
-                            .text_size(px(11.))
+                            .text_size(px(TEXT_MICRO))
                             .text_color(p.text)
                             .flex_1()
                             .min_w(px(0.))
@@ -310,10 +302,10 @@ impl App {
             );
         }
         if self.data.sales.is_empty() && self.data.repairs.is_empty() {
-            activity = activity.child(Label::new("暂无近期业务记录").text_size(px(12.)).text_color(p.muted));
+            activity = activity.child(Label::new("暂无近期业务记录").text_size(px(TEXT_AUX)).text_color(p.muted));
         }
 
-        let colors = [p.primary, p.cyan, p.success, p.warning, p.muted, p.danger];
+        let colors = p.chart_series();
         let mut share_items: Vec<(String, f32, Hsla)> = Vec::new();
         let mut other_qty: f32 = 0.0;
         for (i, name) in categories.iter().enumerate() {

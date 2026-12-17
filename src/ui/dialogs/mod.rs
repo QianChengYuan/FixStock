@@ -14,6 +14,7 @@ mod purchase;
 mod partner;
 mod inventory;
 mod account;
+mod base_hub;
 
 impl App {
     // -----------------------------------------------------------------------
@@ -62,6 +63,8 @@ impl App {
             Some(self.dictionary_add_dialog(window, cx))
         } else if self.dictionary.dict_delete.is_some() {
             Some(self.dictionary_delete_dialog(cx))
+        } else if self.dictionary.dict_hub.is_some() {
+            Some(self.base_hub_dialog(window, cx))
         } else if self.inventory.show_moves {
             Some(self.moves_dialog(window, cx))
         } else if self.inventory.show_adjust {
@@ -85,8 +88,9 @@ impl App {
         let overlay = div()
             .absolute()
             .inset(px(0.))
+            .occlude()
             .p(px(24.))
-            .bg(rgb(0x0f172a).alpha(0.5));
+            .bg(p.overlay);
         if let Some(d) = dialog {
             return overlay
                 .flex()
@@ -99,11 +103,11 @@ impl App {
         if self.session.auth.is_none() {
             return div().into_any_element();
         }
-        // 页面提示放在右下角，避免遮挡标题行的操作按钮
+        // 页面提示放在内容区左下角，避免遮挡顶栏按钮和右侧工单操作区
         div()
             .absolute()
             .bottom(px(44.))
-            .right(px(24.))
+            .left(px(236.))
             .w(px(340.))
             .child(self.toast_banner(&p, cx))
             .into_any_element()
@@ -118,26 +122,16 @@ impl App {
         footer: impl IntoElement,
     ) -> impl IntoElement {
         let p = Palette::new(self.dark);
-        let mut frame = v_flex()
-            .w_full()
-            .max_w(px(720.))
-            .max_h(px(720.))
-            .rounded(px(18.))
-            .bg(p.surface)
-            .border_1()
-            .border_color(p.border)
-            .shadow_lg()
-            .p(px(24.))
-            .gap(px(16.))
+        let mut frame = dialog_card(&p, 720., 720.)
             .child(
                 h_flex()
                     .w_full()
                     .items_start()
                     .child(
                         v_flex()
-                            .gap(px(4.))
-                            .child(Label::new(title).text_size(px(22.)).font_weight(FontWeight::BOLD).text_color(p.text))
-                            .child(Label::new(subtitle).text_size(px(12.)).text_color(p.muted)),
+                            .gap(px(SPACE_1))
+                            .child(Label::new(title).text_size(px(TEXT_MODAL_TITLE)).font_weight(FontWeight::BOLD).text_color(p.text))
+                            .child(Label::new(subtitle).text_size(px(TEXT_AUX)).text_color(p.muted)),
                     )
                     .child(div().flex_1())
                     .child(
@@ -173,8 +167,11 @@ impl App {
                                 this.finance.show_expense = false;
                                 this.finance.show_recycle = false;
                                 this.dictionary.show_dict_add = false;
+                                this.dictionary.dict_hub = None;
                                 this.dictionary.dict_edit_id = None;
                                 this.dictionary.dict_delete = None;
+                                this.dictionary.dict_rp_cat_open = false;
+                                this.dictionary.dict_new_cat_open = false;
                                 this.inventory.show_moves = false;
                                 this.inventory.show_adjust = false;
                                 this.inventory.show_stocktake = false;
@@ -239,16 +236,25 @@ impl App {
                             this.inventory.part_cat_open = !this.inventory.part_cat_open;
                             this.inventory.part_brand_open = false;
                             this.partner.supplier_cat_open = false;
+                            this.dictionary.dict_rp_cat_open = false;
                         }
                         "brand" => {
                             this.inventory.part_brand_open = !this.inventory.part_brand_open;
                             this.inventory.part_cat_open = false;
+                            this.partner.supplier_cat_open = false;
+                            this.dictionary.dict_rp_cat_open = false;
+                        }
+                        "rp_cat" => {
+                            this.dictionary.dict_rp_cat_open = !this.dictionary.dict_rp_cat_open;
+                            this.inventory.part_cat_open = false;
+                            this.inventory.part_brand_open = false;
                             this.partner.supplier_cat_open = false;
                         }
                         _ => {
                             this.partner.supplier_cat_open = !this.partner.supplier_cat_open;
                             this.inventory.part_cat_open = false;
                             this.inventory.part_brand_open = false;
+                            this.dictionary.dict_rp_cat_open = false;
                         }
                     }
                     cx.notify();
@@ -256,14 +262,14 @@ impl App {
             )
             .child(
                 Label::new(current)
-                    .text_size(px(12.))
+                    .text_size(px(TEXT_AUX))
                     .text_color(if is_empty { p.muted } else { p.text })
                     .truncate(),
             )
             .child(
                 Label::new(arrow)
                     .flex_shrink_0()
-                    .text_size(px(10.))
+                    .text_size(px(TEXT_MICRO))
                     .text_color(p.muted),
             );
         let mut wrap = v_flex().w_full().gap(px(4.)).child(handle);
@@ -280,7 +286,7 @@ impl App {
                 list = list.child(
                     div().px(px(10.)).py(px(6.)).child(
                         Label::new("暂无选项，请先在基础资料维护")
-                            .text_size(px(12.))
+                            .text_size(px(TEXT_AUX))
                             .text_color(p.muted),
                     ),
                 );
@@ -307,6 +313,10 @@ impl App {
                                         this.inventory.part_brand = picked.clone();
                                         this.inventory.part_brand_open = false;
                                     }
+                                    "rp_cat" => {
+                                        this.dictionary.dict_rp_category = picked.clone();
+                                        this.dictionary.dict_rp_cat_open = false;
+                                    }
                                     _ => {
                                         this.partner.supplier_category = picked.clone();
                                         this.partner.supplier_cat_open = false;
@@ -317,7 +327,7 @@ impl App {
                         )
                         .child(
                             Label::new(opt)
-                                .text_size(px(12.))
+                                .text_size(px(TEXT_AUX))
                                 .text_color(if selected { p.primary } else { p.text }),
                         ),
                 );

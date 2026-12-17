@@ -33,12 +33,46 @@ impl Default for SessionUi {
     }
 }
 
+/// 提示条语义类型；渲染颜色只由它决定，不靠文案猜测。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ToastKind {
+    #[default]
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
 /// 顶部提示消息状态
 #[derive(Default)]
 pub(crate) struct ToastUi {
     pub(crate) message: Option<String>,
     pub(crate) shown: Option<String>,
+    pub(crate) kind: ToastKind,
     pub(crate) seq: u64,
+}
+
+impl ToastUi {
+    fn set(&mut self, kind: ToastKind, message: impl Into<String>) {
+        self.kind = kind;
+        self.message = Some(message.into());
+    }
+    pub(crate) fn info(&mut self, message: impl Into<String>) {
+        self.set(ToastKind::Info, message);
+    }
+    pub(crate) fn success(&mut self, message: impl Into<String>) {
+        self.set(ToastKind::Success, message);
+    }
+    pub(crate) fn warning(&mut self, message: impl Into<String>) {
+        self.set(ToastKind::Warning, message);
+    }
+    pub(crate) fn error(&mut self, message: impl Into<String>) {
+        self.set(ToastKind::Error, message);
+    }
+    pub(crate) fn clear(&mut self) {
+        self.message = None;
+        self.shown = None;
+    }
 }
 
 /// 正在修改的领料记录
@@ -212,16 +246,82 @@ pub(crate) struct FinanceUi {
     pub(crate) recycle_part_idx: usize,
 }
 
+/// 基础资料首页的分类入口；点击后在对话框内完成该类资料的管理。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DictHub {
+    Dict(usize),
+    FundsAccount,
+    Customers,
+    Suppliers,
+}
+
+impl DictHub {
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            DictHub::Dict(3) => "门店",
+            DictHub::Dict(4) => "仓库",
+            DictHub::Dict(8) => "维修机型",
+            DictHub::Dict(11) => "维修项目",
+            DictHub::Dict(13) => "收支项目",
+            DictHub::Dict(14) => "短信模板",
+            DictHub::Dict(_) => "基础资料",
+            DictHub::FundsAccount => "资金账户",
+            DictHub::Customers => "客户",
+            DictHub::Suppliers => "供应商",
+        }
+    }
+
+    pub(crate) fn subtitle(self) -> &'static str {
+        match self {
+            DictHub::Dict(3) => "门店管理 / 新增 / 修改 / 删除",
+            DictHub::Dict(4) => "仓库管理 / 新增 / 修改 / 删除",
+            DictHub::Dict(8) => "维修机型资料 / 新增 / 修改 / 删除",
+            DictHub::Dict(11) => "维修项目 / 新增 / 修改 / 删除",
+            DictHub::Dict(13) => "日常收支项目 / 新增 / 修改 / 删除",
+            DictHub::Dict(14) => "系统短信通知发送模板",
+            DictHub::Dict(_) => "基础资料维护",
+            DictHub::FundsAccount => "收付款方式 / 新增 / 修改 / 删除",
+            DictHub::Customers => "客户资料 / 新增 / 修改 / 删除",
+            DictHub::Suppliers => "供应商资料 / 新增 / 修改 / 删除",
+        }
+    }
+
+    pub(crate) fn dict_section(self) -> Option<usize> {
+        match self {
+            DictHub::Dict(sec) => Some(sec),
+            DictHub::FundsAccount => Some(5),
+            _ => None,
+        }
+    }
+}
+
 /// 基础资料字典相关状态
 #[derive(Default)]
 pub(crate) struct DictUi {
     pub(crate) dicts: Dictionaries,
+    pub(crate) dict_hub: Option<DictHub>,
     pub(crate) dict_section: Option<usize>,
+    /// “全部字典”分组总览是否打开；分组页返回时保留该标记。
+    pub(crate) dict_all: bool,
     pub(crate) show_dict_add: bool,
     pub(crate) dict_add_section: usize,
     pub(crate) dict_add_type_idx: usize,
+    /// 维修项目新增/编辑时选中的分类名称；新增分类后自动回填。
+    pub(crate) dict_rp_category: String,
+    pub(crate) dict_rp_cat_open: bool,
+    /// 维修项目表单内展开的“新建分类”输入区。
+    pub(crate) dict_new_cat_open: bool,
+    /// 最近通过界面创建的分类/品牌：(分区, 名称)。
+    /// 导航会把它置顶，确保创建后自动选中时能立即看到。
+    pub(crate) dict_recent_category: Option<(usize, String)>,
     pub(crate) dict_edit_id: Option<String>,
     pub(crate) dict_delete: Option<(usize, String, String)>,
+    pub(crate) dict_kw_sub: Option<Subscription>,
+    pub(crate) dict_active: Option<usize>,
+    pub(crate) dict_category: usize,
+    pub(crate) dict_page: usize,
+    pub(crate) dict_page_size: usize,
+    pub(crate) dict_selected_id: Option<String>,
 }
 
 /// 设置与账号管理相关状态

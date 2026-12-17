@@ -59,7 +59,7 @@ impl App {
             list = list.child(
                 div().px(px(10.)).py(px(14.)).child(
                     Label::new("未找到匹配配件，可调整关键词或先到「配件库存」新增配件档案")
-                        .text_size(px(12.))
+                        .text_size(px(TEXT_AUX))
                         .text_color(p.muted),
                 ),
             );
@@ -93,7 +93,7 @@ impl App {
                     .child(
                         div().w(px(14.)).child(
                             Label::new(if selected { "●" } else { "○" })
-                                .text_size(px(11.))
+                                .text_size(px(TEXT_MICRO))
                                 .text_color(if selected { p.primary } else { p.muted }),
                         ),
                     )
@@ -104,25 +104,25 @@ impl App {
                             .gap(px(2.))
                             .child(
                                 Label::new(part.name.clone())
-                                    .text_size(px(12.))
+                                    .text_size(px(TEXT_AUX))
                                     .text_color(p.text)
                                     .truncate(),
                             )
                             .child(
                                 Label::new(sub_line)
-                                    .text_size(px(10.))
+                                    .text_size(px(TEXT_MICRO))
                                     .text_color(p.muted)
                                     .truncate(),
                             ),
                     )
                     .child(
                         Label::new(format!("库存 {}", part.qty))
-                            .text_size(px(11.))
+                            .text_size(px(TEXT_MICRO))
                             .text_color(stock_tone),
                     )
                     .child(
                         Label::new(fmt_money(part.sale_price))
-                            .text_size(px(12.))
+                            .text_size(px(TEXT_AUX))
                             .text_color(p.text),
                     );
                 if selected {
@@ -155,12 +155,12 @@ impl App {
         if editing {
             body = body.child(
                 Label::new("正在修改已领料记录：保存后将自动冲正原领料并重算工单配件成本")
-                    .text_size(px(11.))
+                    .text_size(px(TEXT_MICRO))
                     .text_color(p.primary),
             );
         }
         body = body
-            .child(Label::new("选择配件").text_size(px(12.)).text_color(p.muted))
+            .child(Label::new("选择配件").text_size(px(TEXT_AUX)).text_color(p.muted))
             .child(div().w_full().child(self.input_el("consume_part_kw")))
             .child(
                 div()
@@ -173,11 +173,11 @@ impl App {
                     .p(px(4.))
                     .child(list),
             )
-            .child(Label::new(part_info).text_size(px(11.)).text_color(p.muted));
+            .child(Label::new(part_info).text_size(px(TEXT_MICRO)).text_color(p.muted));
         if selected_part.is_some() && available_qty <= 0 && charge != ChargeType::SelfSupplied {
             body = body.child(
                 Label::new("该配件无可用库存，无法正常领料；可切换计费类型或先补货")
-                    .text_size(px(11.))
+                    .text_size(px(TEXT_MICRO))
                     .text_color(p.danger),
             );
         }
@@ -189,13 +189,13 @@ impl App {
                 .child(
                     v_flex()
                         .gap(px(6.))
-                        .child(Label::new("数量").text_size(px(12.)).text_color(p.muted))
+                        .child(Label::new("数量").text_size(px(TEXT_AUX)).text_color(p.muted))
                         .child(div().w(px(160.)).child(self.input_el("consume_qty"))),
                 )
                 .child(
                     v_flex()
                         .gap(px(6.))
-                        .child(Label::new("计费类型").text_size(px(12.)).text_color(p.muted))
+                        .child(Label::new("计费类型").text_size(px(TEXT_AUX)).text_color(p.muted))
                         .child(cycle_button(&p, charge.label(), cx.listener(move |this, _, _, cx| {
                             this.repair.consume_charge = match this.repair.consume_charge {
                                 ChargeType::Normal => ChargeType::SelfSupplied,
@@ -220,7 +220,7 @@ impl App {
             .gap(px(8.))
             .child(
                 Button::new("consume-cancel")
-                    .ghost()
+                    .secondary()
                     .label("取消")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.repair.show_consume = false;
@@ -237,13 +237,13 @@ impl App {
                         let qty = match qty_text.parse::<i64>() {
                             Ok(q) if q > 0 => q,
                             _ => {
-                                this.toast.message = Some("领料数量必须为大于 0 的整数".into());
+                                this.toast.error("领料数量必须为大于 0 的整数");
                                 cx.notify();
                                 return;
                             }
                         };
                         let Some(part) = this.data.parts.get(this.repair.consume_part).cloned() else {
-                            this.toast.message = Some("暂无可领用的配件".into());
+                            this.toast.error("暂无可领用的配件");
                             cx.notify();
                             return;
                         };
@@ -255,7 +255,7 @@ impl App {
                                 _ => 0,
                             };
                         if charge_type != ChargeType::SelfSupplied && qty > available {
-                            this.toast.message = Some(format!(
+                            this.toast.error(format!(
                                 "「{}」库存不足，当前可领用 {} 件",
                                 part.name, available
                             ));
@@ -348,7 +348,7 @@ impl App {
                             d.status.label(),
                             d.customer
                         ))
-                        .text_size(px(12.))
+                        .text_size(px(TEXT_AUX))
                         .text_color(p.text),
                     )
                     .child(
@@ -366,19 +366,19 @@ impl App {
                                 fmt_money(net_paid)
                             )
                         })
-                        .text_size(px(11.))
+                        .text_size(px(TEXT_MICRO))
                         .text_color(p.muted),
                     ),
             );
         } else {
             body = body.child(
-                Label::new("请先在左侧选择工单").text_size(px(12.)).text_color(p.muted),
+                Label::new("请先在左侧选择工单").text_size(px(TEXT_AUX)).text_color(p.muted),
             );
         }
         body = body
-            .child(Label::new("金额（元）").text_size(px(12.)).text_color(p.muted))
+            .child(Label::new("金额（元）").text_size(px(TEXT_AUX)).text_color(p.muted))
             .child(div().w(px(240.)).child(self.input_el("pay_amount")))
-            .child(Label::new("支付方式").text_size(px(12.)).text_color(p.muted))
+            .child(Label::new("支付方式").text_size(px(TEXT_AUX)).text_color(p.muted))
             .child(cycle_button(&p, method.label(), cx.listener(move |this, _, _, cx| {
                 this.repair.pay_method = match this.repair.pay_method {
                     PaymentMethod::Cash => PaymentMethod::Wechat,
@@ -391,7 +391,7 @@ impl App {
         if id.is_some() && !deposit_allowed && !can_pay && !can_refund {
             body = body.child(
                 Label::new("当前工单状态无需收款或退款")
-                    .text_size(px(11.))
+                    .text_size(px(TEXT_MICRO))
                     .text_color(p.muted),
             );
         }
@@ -401,7 +401,7 @@ impl App {
             .gap(px(8.))
             .child(
                 Button::new("pay-cancel")
-                    .ghost()
+                    .secondary()
                     .label("取消")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.repair.show_payment = false;
@@ -414,16 +414,16 @@ impl App {
                 let rid_deposit = id.clone();
                 footer = footer.child(
                     Button::new("add-deposit")
-                        .ghost()
+                        .secondary()
                         .label("收定金")
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let Some(amount) = parse_money_cents(&this.text("pay_amount", cx)) else {
-                                this.toast.message = Some("金额格式不正确".into());
+                                this.toast.error("金额格式不正确");
                                 cx.notify();
                                 return;
                             };
                             if amount <= 0 {
-                                this.toast.message = Some("金额必须大于 0".into());
+                                this.toast.error("金额必须大于 0");
                                 cx.notify();
                                 return;
                             }
@@ -440,16 +440,16 @@ impl App {
                 let rid_refund = id.clone();
                 footer = footer.child(
                     Button::new("refund-pay")
-                        .ghost()
+                        .secondary()
                         .label("退款")
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let Some(amount) = parse_money_cents(&this.text("pay_amount", cx)) else {
-                                this.toast.message = Some("金额格式不正确".into());
+                                this.toast.error("金额格式不正确");
                                 cx.notify();
                                 return;
                             };
                             if amount <= 0 {
-                                this.toast.message = Some("金额必须大于 0".into());
+                                this.toast.error("金额必须大于 0");
                                 cx.notify();
                                 return;
                             }
@@ -470,12 +470,12 @@ impl App {
                         .label("收款")
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let Some(amount) = parse_money_cents(&this.text("pay_amount", cx)) else {
-                                this.toast.message = Some("金额格式不正确".into());
+                                this.toast.error("金额格式不正确");
                                 cx.notify();
                                 return;
                             };
                             if amount <= 0 {
-                                this.toast.message = Some("金额必须大于 0".into());
+                                this.toast.error("金额必须大于 0");
                                 cx.notify();
                                 return;
                             }

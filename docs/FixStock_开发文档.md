@@ -299,7 +299,9 @@ fixstock/
 │   ├── 003_seed.sql
 │   ├── 004_design_extend.sql
 │   ├── 005_design_seed.sql
-│   └── 006_part_sequence.sql
+│   ├── 006_part_sequence.sql
+│   ├── 007_base_materials.sql   # 基础资料导入（维修机型/项目/收支项目）
+│   └── 008_full_models.sql      # 完整维修机型字典（26 个品牌）
 ├── src/
 │   ├── main.rs             # 启动、日志、读取配置、数据库初始化、打开窗口
 │   ├── lib.rs              # 模块导出
@@ -1246,11 +1248,15 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (4, include_str!("../migrations/004_design_extend.sql")),
     (5, include_str!("../migrations/005_design_seed.sql")),
     (6, include_str!("../migrations/006_part_sequence.sql")),
+    (7, include_str!("../migrations/007_base_materials.sql")),
+    (8, include_str!("../migrations/008_full_models.sql")),
 ];
 ```
 
 > - `001_init` / `002_indexes` 建立核心业务表与索引；`003_seed` 写入机型字典等基础数据。
 > - `004_design_extend` / `005_design_seed` 扩展界面设计涉及的字段与基础资料；`006_part_sequence` 增加配件序列相关支持。
+> - `007_base_materials` 导入三份 Excel 基础资料：100 个维修机型（写入 `models` 与 `product_models`）、10 个维修项目分类与 33 个维修项目（含维修方案、工时费 0）、9 个新增收支项目（“其他收入”与原有字典重名自动跳过）；全部按名称去重，不会覆盖已有字典项。
+> - `008_full_models` 导入用户补充的完整维修机型文件，共 2153 个唯一机型、26 个品牌；清理了零宽字符与乱码替换符，与 007 中已有 100 条按名称去重后实际新增 2051 条。
 > - 默认管理员在首次启动时由 `ensure_admin` 创建（`admin` / `admin123`，运行时生成 Argon2 密码哈希写库），可在设置页修改密码；迁移脚本中不保留固定密码哈希。
 
 ### 9.2 金额类型
@@ -1370,7 +1376,9 @@ pub(crate) fn send(&mut self, task: Task) {
 ### 9.9 性能要点
 
 - 列表查询使用 `LIMIT/OFFSET` 分页 + 覆盖索引；工单列表默认仅查近 90 天，历史走筛选。
-- `DataTable` 使用虚拟滚动，只渲染可见行。
+- 基础资料字典页（含 2000+ 手机型号）顶部提供关键词搜索，每个分类表格最多渲染 200 行并显示匹配总数，避免一次性构建上千个 UI 元素。
+- 分组页每个分类提供“管理 →”入口，进入参考图风格的详情布局：左侧分类树（按品牌 / 项目类别 / 收支类型统计），右侧分页表格（50/100/200 条切换、首页/上页/下页/末页），顶部工具栏含新增、修改、删除与搜索；维修项目表展示项目类别、维修项目、维修方案与工时费。
+- 维修单设备选择器按关键词过滤后同样最多渲染 200 行，并预先建立“品牌+机型 / 机型 / id → 下标”索引，避免逐行线性查找。
 - 详情抽屉按需加载关联明细，不随列表预加载。
 - 写操作批量提交，避免逐条事务。
 - 图表数据在服务层按天聚合后返回，不在 UI 层遍历原始流水。

@@ -283,6 +283,7 @@ pub enum Task {
         section: usize,
         name: String,
         value: String,
+        category_id: String,
     },
     UpdateDictionaryItem {
         auth: AuthContext,
@@ -290,6 +291,7 @@ pub enum Task {
         id: String,
         name: String,
         value: String,
+        category_id: String,
     },
     DeleteDictionaryItem {
         auth: AuthContext,
@@ -699,8 +701,9 @@ fn handle(pool: &SqlitePool, task: Task) -> Result<ResultData> {
             section,
             name,
             value,
+            category_id,
         } => {
-            service::add_dictionary_item(pool, &auth, section, &name, &value)?;
+            service::add_dictionary_item(pool, &auth, section, &name, &value, &category_id)?;
             ResultData::Unit
         }
         Task::UpdateDictionaryItem {
@@ -709,8 +712,9 @@ fn handle(pool: &SqlitePool, task: Task) -> Result<ResultData> {
             id,
             name,
             value,
+            category_id,
         } => {
-            service::update_dictionary_item(pool, &auth, section, &id, &name, &value)?;
+            service::update_dictionary_item(pool, &auth, section, &id, &name, &value, &category_id)?;
             ResultData::Unit
         }
         Task::DeleteDictionaryItem { auth, section, id } => {

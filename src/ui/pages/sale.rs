@@ -34,11 +34,11 @@ impl App {
             .w_full()
             .items_center()
             .gap(px(8.))
-            .child(page_title(&p, "销售管理", "选配件 · 核库存 · 收款开单"))
+            .child(page_title(&p, "销售开单", "选配件 · 核库存 · 收款开单"))
             .child(div().flex_1())
             .child(
                 Label::new(format!("累计零售单 {} 笔", self.data.reports.sale_count))
-                    .text_size(px(12.))
+                    .text_size(px(TEXT_AUX))
                     .text_color(p.muted),
             );
 
@@ -54,24 +54,10 @@ impl App {
         for (idx, label) in cats.into_iter().enumerate() {
             let i = idx;
             let active = self.sale.sale_category == idx;
-            cat_row = cat_row.child(
-                div()
-                    .px(px(10.))
-                    .py(px(5.))
-                    .rounded_full()
-                    .cursor_pointer()
-                    .bg(if active { p.primary } else { Hsla::transparent_black() })
-                    .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                        this.sale.sale_category = i;
-                        cx.notify();
-                    }))
-                    .child(
-                        Label::new(label)
-                            .text_size(px(11.))
-                            .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                            .text_color(if active { color(0xffffff) } else { p.muted }),
-                    ),
-            );
+            cat_row = cat_row.child(tonal_chip(&p, &label, active, cx.listener(move |this, _, _, cx| {
+                this.sale.sale_category = i;
+                cx.notify();
+            })));
         }
 
         let keyword = self.text("sale_kw", cx).trim().to_lowercase();
@@ -148,14 +134,14 @@ impl App {
                         .gap(px(2.))
                         .child(
                             Label::new(part.name.clone())
-                                .text_size(px(12.))
+                                .text_size(px(TEXT_AUX))
                                 .text_color(if sold_out { p.muted } else { p.text })
                                 .w_full()
                                 .truncate(),
                         )
                         .child(
                             Label::new(sub_line)
-                                .text_size(px(10.))
+                                .text_size(px(TEXT_MICRO))
                                 .text_color(p.muted)
                                 .w_full()
                                 .truncate(),
@@ -168,19 +154,19 @@ impl App {
                         .gap(px(2.))
                         .child(
                             Label::new(fmt_money(part.sale_price))
-                                .text_size(px(12.))
+                                .text_size(px(TEXT_AUX))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(if sold_out { p.muted } else { p.primary }),
                         )
                         .child(
                             Label::new(stock_text)
-                                .text_size(px(10.))
+                                .text_size(px(TEXT_MICRO))
                                 .text_color(stock_color),
                         ),
                 )
                 .child(
                     Label::new(add_label)
-                        .text_size(px(11.))
+                        .text_size(px(TEXT_MICRO))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(if sold_out {
                             p.muted
@@ -201,10 +187,10 @@ impl App {
                             .map(|x| x.qty)
                             .unwrap_or(0);
                         if stock <= 0 {
-                            this.toast.message = Some(format!("「{}」库存不足，无法加入清单", pname));
+                            this.toast.error(format!("「{}」库存不足，无法加入清单", pname));
                         } else if let Some(item) = this.sale.sale_cart.iter_mut().find(|x| x.part_id == pid) {
                             if item.qty >= stock {
-                                this.toast.message = Some(format!("「{}」库存仅剩 {} 件", pname, stock));
+                                this.toast.error(format!("「{}」库存仅剩 {} 件", pname, stock));
                             } else {
                                 item.qty += 1;
                             }
@@ -245,7 +231,7 @@ impl App {
                         match_count,
                         filtered.len()
                     ))
-                    .text_size(px(10.))
+                    .text_size(px(TEXT_MICRO))
                     .text_color(p.muted),
                 ),
             );
@@ -253,34 +239,22 @@ impl App {
         if filtered.is_empty() {
             part_list = part_list.child(placeholder(&p, "没有匹配的配件，请更换关键词或分类"));
         }
-        let left = v_flex()
+        let left = card_frame(&p)
             .w(px(340.))
             .flex_shrink_0()
             .h_full()
             .min_h(px(0.))
-            .rounded(px(14.))
-            .bg(p.surface)
-            .border_1()
-            .border_color(p.border)
-            .shadow_sm()
-            .p(px(16.))
-            .gap(px(10.))
             .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        Label::new("选择配件")
-                            .text_size(px(16.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text),
-                    )
-                    .child(
+                panel_header(
+                    &p,
+                    "选择配件",
+                    Some(
                         Label::new(format!("{} 个匹配", match_count))
-                            .text_size(px(11.))
-                            .text_color(p.muted),
+                            .text_size(px(TEXT_AUX))
+                            .text_color(p.muted)
+                            .into_any_element(),
                     ),
+                ),
             )
             .child(div().w_full().child(self.input_el("sale_kw")))
             .child(cat_row)
@@ -328,7 +302,7 @@ impl App {
                     .gap(px(2.))
                     .child(
                         Label::new(name.clone())
-                            .text_size(px(12.))
+                            .text_size(px(TEXT_AUX))
                             .text_color(p.text)
                             .w_full()
                             .truncate(),
@@ -339,7 +313,7 @@ impl App {
                         } else {
                             sku
                         })
-                        .text_size(px(10.))
+                        .text_size(px(TEXT_MICRO))
                         .text_color(p.muted)
                         .w_full()
                         .truncate(),
@@ -350,7 +324,7 @@ impl App {
                     .flex_shrink_0()
                     .child(
                         Label::new(stock.to_string())
-                            .text_size(px(12.))
+                            .text_size(px(TEXT_AUX))
                             .text_color(if low { p.danger } else { p.muted }),
                     )
                     .into_any_element(),
@@ -382,7 +356,7 @@ impl App {
                                         cx.notify();
                                     })),
                             )
-                            .child(Label::new(item.qty.to_string()).text_size(px(12.)).text_color(p.text))
+                            .child(Label::new(item.qty.to_string()).text_size(px(TEXT_AUX)).text_color(p.text))
                             .child(
                                 Button::new(format!("qty-plus-{}", i))
                                     .ghost()
@@ -401,7 +375,7 @@ impl App {
                                             .find(|x| x.part_id == pid_plus)
                                         {
                                             if it.qty >= stock {
-                                                this.toast.message = Some(format!(
+                                                this.toast.error(format!(
                                                     "「{}」库存仅剩 {} 件",
                                                     pname_plus, stock
                                                 ));
@@ -444,47 +418,39 @@ impl App {
         if self.sale.sale_cart.is_empty() {
             cart_lines = cart_lines.child(placeholder(&p, "点击左侧配件加入清单，支持按名称 / 编码 / 条形码搜索"));
         }
-        let mid = v_flex()
+        let mid = card_frame(&p)
             .flex_1()
             .min_w(px(0.))
             .h_full()
             .min_h(px(0.))
-            .rounded(px(14.))
-            .bg(p.surface)
-            .border_1()
-            .border_color(p.border)
-            .shadow_sm()
-            .p(px(16.))
-            .gap(px(12.))
             .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        Label::new("购物清单")
-                            .text_size(px(16.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text),
-                    )
-                    .child(
-                        Label::new(format!("共 {} 项 / {} 件", self.sale.sale_cart.len(), cart_qty))
-                            .text_size(px(12.))
-                            .text_color(p.muted),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("clear-sale-cart")
-                            .ghost()
-                            .small()
-                            .label("清空清单")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.sale.sale_cart.clear();
-                                this.set_text("discount", "", window, cx);
-                                this.set_text("sale_paid", "", window, cx);
-                                cx.notify();
-                            })),
+                panel_header(
+                    &p,
+                    "购物清单",
+                    Some(
+                        h_flex()
+                            .items_center()
+                            .gap(px(SPACE_2))
+                            .child(
+                                Label::new(format!("共 {} 项 / {} 件", self.sale.sale_cart.len(), cart_qty))
+                                    .text_size(px(TEXT_AUX))
+                                    .text_color(p.muted),
+                            )
+                            .child(
+                                Button::new("clear-sale-cart")
+                                    .secondary()
+                                    .small()
+                                    .label("清空清单")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.sale.sale_cart.clear();
+                                        this.set_text("discount", "", window, cx);
+                                        this.set_text("sale_paid", "", window, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .into_any_element(),
                     ),
+                ),
             )
             .child(
                 div()
@@ -591,7 +557,7 @@ impl App {
                     cx.notify();
                 }),
             )
-            .child(Label::new("客户").text_size(px(11.)).text_color(p.muted))
+            .child(Label::new("客户").text_size(px(TEXT_MICRO)).text_color(p.muted))
             .child(
                 v_flex()
                     .flex_1()
@@ -599,20 +565,20 @@ impl App {
                     .gap(px(2.))
                     .child(
                         Label::new(customer_name)
-                            .text_size(px(12.))
+                            .text_size(px(TEXT_AUX))
                             .text_color(p.text)
                             .w_full()
                             .truncate(),
                     )
                     .child(
                         Label::new(customer_meta)
-                            .text_size(px(10.))
+                            .text_size(px(TEXT_MICRO))
                             .text_color(p.muted)
                             .w_full()
                             .truncate(),
                     ),
             )
-            .child(Label::new("选择 ›").text_size(px(11.)).text_color(p.primary));
+            .child(Label::new("选择 ›").text_size(px(TEXT_MICRO)).text_color(p.primary));
 
         let methods = [
             PaymentMethod::Wechat,
@@ -637,7 +603,7 @@ impl App {
                         this.sale.sale_method = m;
                         cx.notify();
                     }))
-                    .child(Label::new(method.label()).text_size(px(12.)).text_color(if active { p.primary } else { p.muted })),
+                    .child(Label::new(method.label()).text_size(px(TEXT_AUX)).text_color(if active { p.primary } else { p.muted })),
             );
         }
 
@@ -647,21 +613,21 @@ impl App {
                 .w_full()
                 .items_center()
                 .gap(px(8.))
-                .child(Label::new("优惠减免").text_size(px(12.)).text_color(p.muted))
+                .child(Label::new("优惠减免").text_size(px(TEXT_AUX)).text_color(p.muted))
                 .child(div().flex_1())
                 .child(div().w(px(120.)).child(self.input_el("discount")))
-                .child(Label::new("元").text_size(px(12.)).text_color(p.muted)),
+                .child(Label::new("元").text_size(px(TEXT_AUX)).text_color(p.muted)),
         );
         if !discount_valid {
             settle = settle.child(
                 Label::new("优惠减免格式不正确，请输入非负金额")
-                    .text_size(px(11.))
+                    .text_size(px(TEXT_MICRO))
                     .text_color(p.danger),
             );
         } else if discount_too_large {
             settle = settle.child(
                 Label::new("优惠减免不能超过商品小计")
-                    .text_size(px(11.))
+                    .text_size(px(TEXT_MICRO))
                     .text_color(p.danger),
             );
         }
@@ -669,7 +635,7 @@ impl App {
             v_flex()
                 .w_full()
                 .gap(px(2.))
-                .child(Label::new("应收金额").text_size(px(12.)).text_color(p.muted))
+                .child(Label::new("应收金额").text_size(px(TEXT_AUX)).text_color(p.muted))
                 .child(
                     h_flex()
                         .w_full()
@@ -684,7 +650,7 @@ impl App {
                         .child(div().flex_1())
                         .child(
                             Label::new(format!("小计 {}", fmt_money(subtotal)))
-                                .text_size(px(11.))
+                                .text_size(px(TEXT_MICRO))
                                 .text_color(p.muted),
                         ),
                 ),
@@ -694,7 +660,7 @@ impl App {
                 .w_full()
                 .items_center()
                 .gap(px(8.))
-                .child(Label::new("实收金额").text_size(px(12.)).text_color(p.muted))
+                .child(Label::new("实收金额").text_size(px(TEXT_AUX)).text_color(p.muted))
                 .child(div().flex_1())
                 .child(div().w(px(140.)).child(self.input_el("sale_paid")))
                 .child(
@@ -711,13 +677,13 @@ impl App {
         if !paid_valid {
             settle = settle.child(
                 Label::new("实收金额格式不正确，请输入非负金额")
-                    .text_size(px(11.))
+                    .text_size(px(TEXT_MICRO))
                     .text_color(p.danger),
             );
         } else if over_paid {
             settle = settle.child(
                 Label::new(format!("实收高于应收 {}", fmt_money(paid - payable)))
-                    .text_size(px(11.))
+                    .text_size(px(TEXT_MICRO))
                     .text_color(p.danger),
             );
         } else if debt > 0 {
@@ -727,23 +693,23 @@ impl App {
                     fmt_money(debt),
                     if paid > 0 { "部分收款" } else { "全额赊账" }
                 ))
-                .text_size(px(11.))
+                .text_size(px(TEXT_MICRO))
                 .text_color(p.warning),
             );
             if customer.is_none() {
                 settle = settle.child(
                     Label::new("当前为散客赊账，建议先选择客户以便后续对账与还款")
-                        .text_size(px(10.))
+                        .text_size(px(TEXT_MICRO))
                         .text_color(p.warning),
                 );
             }
         } else {
             settle = settle.child(
-                Label::new("已全额收款").text_size(px(11.)).text_color(p.success),
+                Label::new("已全额收款").text_size(px(TEXT_MICRO)).text_color(p.success),
             );
         }
         settle = settle
-            .child(Label::new("支付方式").text_size(px(11.)).text_color(p.muted))
+            .child(Label::new("支付方式").text_size(px(TEXT_MICRO)).text_color(p.muted))
             .child(method_row)
             .child(
                 Button::new("confirm-sale")
@@ -752,7 +718,7 @@ impl App {
                     .label("确认开单")
                     .on_click(cx.listener(|this, _, window, cx| {
                         if this.sale.sale_cart.is_empty() {
-                            this.toast.message = Some("请先选择配件加入购物清单".into());
+                            this.toast.error("请先选择配件加入购物清单");
                             cx.notify();
                             return;
                         }
@@ -761,24 +727,24 @@ impl App {
                         for (idx, x) in this.sale.sale_cart.iter().enumerate() {
                             let Some(part) = this.data.parts.iter().find(|part| part.id == x.part_id)
                             else {
-                                this.toast.message = Some("清单中存在已不存在的配件，请移除后重试".into());
+                                this.toast.error("清单中存在已不存在的配件，请移除后重试");
                                 cx.notify();
                                 return;
                             };
                             let price_key = format!("sale_price_{}", x.part_id);
                             let price_text = this.text(&price_key, cx);
                             let Some(unit_price) = parse_money_cents(&price_text) else {
-                                this.toast.message = Some(format!("第 {} 行单价格式不正确", idx + 1));
+                                this.toast.error(format!("第 {} 行单价格式不正确", idx + 1));
                                 cx.notify();
                                 return;
                             };
                             if unit_price < 0 {
-                                this.toast.message = Some(format!("第 {} 行单价不能为负", idx + 1));
+                                this.toast.error(format!("第 {} 行单价不能为负", idx + 1));
                                 cx.notify();
                                 return;
                             }
                             if x.qty > part.qty {
-                                this.toast.message = Some(format!(
+                                this.toast.error(format!(
                                     "「{}」库存不足，当前库存仅 {} 件",
                                     part.name, part.qty
                                 ));
@@ -800,14 +766,14 @@ impl App {
                             match parse_money_cents(&discount_text) {
                                 Some(d) if d >= 0 => d,
                                 _ => {
-                                    this.toast.message = Some("优惠减免格式不正确，请输入非负金额".into());
+                                    this.toast.error("优惠减免格式不正确，请输入非负金额");
                                     cx.notify();
                                     return;
                                 }
                             }
                         };
                         if discount > subtotal {
-                            this.toast.message = Some("优惠减免不能超过商品小计".into());
+                            this.toast.error("优惠减免不能超过商品小计");
                             cx.notify();
                             return;
                         }
@@ -819,14 +785,14 @@ impl App {
                             match parse_money_cents(&paid_text) {
                                 Some(v) if v >= 0 => v,
                                 _ => {
-                                    this.toast.message = Some("实收金额格式不正确，请输入非负金额".into());
+                                    this.toast.error("实收金额格式不正确，请输入非负金额");
                                     cx.notify();
                                     return;
                                 }
                             }
                         };
                         if paid > payable {
-                            this.toast.message = Some("实收金额不能高于应收金额".into());
+                            this.toast.error("实收金额不能高于应收金额");
                             cx.notify();
                             return;
                         }
@@ -872,10 +838,10 @@ impl App {
                     .w_full()
                     .items_center()
                     .gap(px(6.))
-                    .child(Label::new(sale.order_no.clone()).text_size(px(11.)).text_color(p.primary))
-                    .child(Label::new(status_label).text_size(px(10.)).text_color(p.text_tone(&sale.status)))
+                    .child(Label::new(sale.order_no.clone()).text_size(px(TEXT_MICRO)).text_color(p.primary))
+                    .child(Label::new(status_label).text_size(px(TEXT_AUX)).text_color(p.text_tone(&sale.status)))
                     .child(div().flex_1())
-                    .child(Label::new(fmt_money(sale.total)).text_size(px(11.)).text_color(p.muted))
+                    .child(Label::new(fmt_money(sale.total)).text_size(px(TEXT_MICRO)).text_color(p.muted))
                     .child(
                         Button::new(format!("view-sale-{}", sale.id))
                             .ghost()
@@ -891,45 +857,21 @@ impl App {
             );
         }
         if self.data.sales.is_empty() {
-            recent = recent.child(Label::new("暂无单据").text_size(px(12.)).text_color(p.muted));
+            recent = recent.child(Label::new("暂无单据").text_size(px(TEXT_AUX)).text_color(p.muted));
         }
 
-        let settle_card = v_flex()
+        let settle_card = card_frame(&p)
             .w_full()
             .min_w(px(0.))
             .flex_shrink_0()
-            .rounded(px(14.))
-            .bg(p.surface)
-            .border_1()
-            .border_color(p.border)
-            .shadow_sm()
-            .p(px(16.))
-            .gap(px(12.))
-            .child(
-                Label::new("结算信息")
-                    .text_size(px(16.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text),
-            )
+            .child(panel_header(&p, "结算信息", None))
             .child(settle);
-        let recent_card = v_flex()
+        let recent_card = card_frame(&p)
             .w_full()
             .min_w(px(0.))
             .flex_1()
             .min_h(px(0.))
-            .rounded(px(14.))
-            .bg(p.surface)
-            .border_1()
-            .border_color(p.border)
-            .shadow_sm()
-            .p(px(16.))
-            .gap(px(12.))
-            .child(
-                Label::new("最近单据")
-                    .text_size(px(16.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text),
-            )
+            .child(panel_header(&p, "最近单据", None))
             .child(
                 div()
                     .flex_1()
@@ -1011,7 +953,7 @@ impl App {
                 .child(
                     div().w(px(14.)).child(
                         Label::new(if walk_in_selected { "✓" } else { "○" })
-                            .text_size(px(12.))
+                            .text_size(px(TEXT_AUX))
                             .text_color(if walk_in_selected { p.primary } else { p.muted }),
                     ),
                 )
@@ -1022,13 +964,13 @@ impl App {
                         .gap(px(2.))
                         .child(
                             Label::new("散客（不记名）")
-                                .text_size(px(12.))
+                                .text_size(px(TEXT_AUX))
                                 .text_color(if walk_in_selected { p.primary } else { p.text })
                                 .truncate(),
                         )
                         .child(
                             Label::new("默认选项，不关联客户档案")
-                                .text_size(px(10.))
+                                .text_size(px(TEXT_MICRO))
                                 .text_color(p.muted)
                                 .truncate(),
                         ),
@@ -1076,7 +1018,7 @@ impl App {
                     .child(
                         div().w(px(14.)).child(
                             Label::new(if selected { "✓" } else { "○" })
-                                .text_size(px(12.))
+                                .text_size(px(TEXT_AUX))
                                 .text_color(if selected { p.primary } else { p.muted }),
                         ),
                     )
@@ -1087,13 +1029,13 @@ impl App {
                             .gap(px(2.))
                             .child(
                                 Label::new(c.name.clone())
-                                    .text_size(px(12.))
+                                    .text_size(px(TEXT_AUX))
                                     .text_color(if selected { p.primary } else { p.text })
                                     .truncate(),
                             )
                             .child(
                                 Label::new(sub_line)
-                                    .text_size(px(10.))
+                                    .text_size(px(TEXT_MICRO))
                                     .text_color(p.muted)
                                     .truncate(),
                             ),
@@ -1104,7 +1046,7 @@ impl App {
             list = list.child(
                 div().px(px(10.)).py(px(14.)).child(
                     Label::new("暂无匹配客户，可到「客户管理」新增客户")
-                        .text_size(px(12.))
+                        .text_size(px(TEXT_AUX))
                         .text_color(p.muted),
                 ),
             );
@@ -1117,13 +1059,13 @@ impl App {
                     .gap(px(4.))
                     .child(
                         Label::new("选择客户")
-                            .text_size(px(18.))
+                            .text_size(px(TEXT_MODAL_TITLE))
                             .font_weight(FontWeight::BOLD)
                             .text_color(p.text),
                     )
                     .child(
                         Label::new("按姓名、电话或联系人搜索，点击即可选用")
-                            .text_size(px(12.))
+                            .text_size(px(TEXT_AUX))
                             .text_color(p.muted),
                     ),
             )
@@ -1143,31 +1085,21 @@ impl App {
             .gap(px(8.))
             .child(
                 Label::new(format!("共 {} 位客户", self.data.customers.len()))
-                    .text_size(px(12.))
+                    .text_size(px(TEXT_AUX))
                     .text_color(p.muted),
             )
             .child(div().flex_1())
             .child(
                 Button::new("sale-cust-picker-done")
-                    .ghost()
+                    .secondary()
                     .label("关闭")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.sale.show_sale_customer_picker = false;
                         cx.notify();
                     })),
             );
-        v_flex()
-            .w_full()
-            .max_w(px(520.))
-            .max_h(px(600.))
-            .rounded(px(18.))
-            .bg(p.surface)
-            .border_1()
-            .border_color(p.border)
-            .shadow_lg()
-            .p(px(22.))
-            .gap(px(14.))
-            .child(header)
+        let mut frame = dialog_card(&p, 520., 720.).child(header);
+        frame = frame
             .child(div().w_full().child(self.input_el("sale_cust_kw")))
             .child(
                 div()
@@ -1180,7 +1112,7 @@ impl App {
                     .p(px(4.))
                     .child(list),
             )
-            .child(footer)
-            .into_any_element()
+            .child(footer);
+        frame.into_any_element()
     }
 }

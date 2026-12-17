@@ -29,7 +29,7 @@ pub(crate) const FIELDS: &[(&str, &str, &str, bool)] = &[
     ("search", "搜索工单 / 配件 / IMEI", "", false),
     ("repair_kw", "工单号 / 客户 / 机型 / 故障", "", false),
     ("repair_fee", "完工应收（元）", "", false),
-    ("part_kw", "配件名称 / 编码", "", false),
+    ("part_kw", "名称 / 编码 / 机型 / 品牌", "", false),
     ("sale_kw", "扫码 / 搜索配件", "", false),
     ("sale_paid", "实收金额（默认全额）", "", false),
     ("discount", "0.00", "", false),
@@ -62,6 +62,7 @@ pub(crate) const FIELDS: &[(&str, &str, &str, bool)] = &[
     ("cust_address", "地址", "", false),
     ("cust_note", "备注", "", false),
     ("sup_kw", "搜索供应商名称 / 电话 / 联系人", "", false),
+    ("dict_kw", "搜索名称…", "", false),
     ("sup_name", "请输入供应商名称", "", false),
     ("sup_contact", "联系人", "", false),
     ("sup_phone", "联系电话", "", false),
@@ -94,5 +95,6 @@ pub(crate) const FIELDS: &[(&str, &str, &str, bool)] = &[
     ("u_commission", "提成比例（万分比，1000=10%）", "0", false),
     ("sale_repay", "还款金额（元）", "0.00", false),
     ("dict_name", "请输入名称", "", false),
+    ("dict_new_cat", "输入新分类名称", "", false),
     ("dict_value", "工时费（元）/ 模板内容", "", false),
 ];

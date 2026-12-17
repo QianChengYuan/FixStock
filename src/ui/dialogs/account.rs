@@ -24,7 +24,7 @@ impl App {
                 h_flex()
                     .items_center()
                     .gap(px(10.))
-                    .child(Label::new(label).text_size(px(12.)).text_color(p.muted).w(px(170.)))
+                    .child(Label::new(label).text_size(px(TEXT_AUX)).text_color(p.muted).w(px(170.)))
                     .child(div().flex_1().child(self.input_el(key))),
             );
         }
@@ -33,7 +33,7 @@ impl App {
                 h_flex()
                     .items_center()
                     .gap(px(10.))
-                    .child(Label::new("角色").text_size(px(12.)).text_color(p.muted).w(px(170.)))
+                    .child(Label::new("角色").text_size(px(TEXT_AUX)).text_color(p.muted).w(px(170.)))
                     .child(cycle_button(&p, self.settings_ui.user_role.label().to_string(), cx.listener(|this, _, _, cx| {
                         this.settings_ui.user_role = match this.settings_ui.user_role {
                             AppRole::Admin => AppRole::Manager,
@@ -49,7 +49,7 @@ impl App {
                 h_flex()
                     .items_center()
                     .gap(px(10.))
-                    .child(Label::new("状态").text_size(px(12.)).text_color(p.muted).w(px(170.)))
+                    .child(Label::new("状态").text_size(px(TEXT_AUX)).text_color(p.muted).w(px(170.)))
                     .child(cycle_button(
                         &p,
                         if active { "启用".to_string() } else { "停用".to_string() },
@@ -68,7 +68,7 @@ impl App {
             .gap(px(8.))
             .child(
                 Button::new("user-cancel")
-                    .ghost()
+                    .secondary()
                     .label("取消")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.settings_ui.show_user = false;
@@ -111,24 +111,24 @@ impl App {
         body = body
             .child(
                 Label::new(format!("客户：{} 设备：{}", d.customer, d.device))
-                    .text_size(px(13.)).text_color(p.text),
+                    .text_size(px(TEXT_BODY)).text_color(p.text),
             )
             .child(
                 Label::new(format!("状态：{} 故障：{}", d.status.label(), d.fault_desc))
-                    .text_size(px(12.)).text_color(p.muted),
+                    .text_size(px(TEXT_AUX)).text_color(p.muted),
             )
-            .child(Label::new("费用明细（报价）").text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(p.text));
+            .child(Label::new("费用明细（报价）").text_size(px(TEXT_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(p.text));
         for (name, qty, price, _, _) in &d.quote {
             body = body.child(
                 Label::new(format!("{} ×{} 小计 {}", name, qty, fmt_money(*price * *qty)))
-                    .text_size(px(12.)).text_color(p.text),
+                    .text_size(px(TEXT_AUX)).text_color(p.text),
             );
         }
-        body = body.child(Label::new("领料成本").text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(p.text));
+        body = body.child(Label::new("领料成本").text_size(px(TEXT_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(p.text));
         for (name, qty, cost, ct) in &d.usages {
             body = body.child(
                 Label::new(format!("{} ×{} {} {}", name, qty, fmt_money(*cost), ct.label()))
-                    .text_size(px(12.)).text_color(p.text),
+                    .text_size(px(TEXT_AUX)).text_color(p.text),
             );
         }
         body = body.child(
@@ -136,9 +136,9 @@ impl App {
                 "报价 {} · 应收 {} · 已收 {} · 成本 {} · 定金 {}",
                 fmt_money(d.quoted_fee), fmt_money(d.final_fee), fmt_money(d.paid), fmt_money(d.parts_cost), fmt_money(d.deposit)
             ))
-            .text_size(px(13.)).text_color(p.primary),
+            .text_size(px(TEXT_BODY)).text_color(p.primary),
         );
-        body = body.child(Label::new("状态日志").text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(p.text));
+        body = body.child(Label::new("状态日志").text_size(px(TEXT_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(p.text));
         for (from, to, note) in &d.logs {
             let from_label = if from.is_empty() {
                 "新建".to_string()
@@ -148,7 +148,7 @@ impl App {
             let to_label = RepairStatus::parse(to).label();
             body = body.child(
                 Label::new(format!("{from_label} → {to_label}（{note}）"))
-                    .text_size(px(11.)).text_color(p.muted),
+                    .text_size(px(TEXT_MICRO)).text_color(p.muted),
             );
         }
         let footer = h_flex()

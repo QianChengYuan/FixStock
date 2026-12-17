@@ -348,11 +348,23 @@ pub struct RepairRow {
     pub order_no: String,
     pub customer_name: String,
     pub device: String,
+    pub imei: String,
     pub fault_desc: String,
     pub status: RepairStatus,
+    pub quoted_fee: Cents,
     pub final_fee: Cents,
     pub technician_name: String,
     pub created_at: String,
+}
+impl RepairRow {
+    /// 列表展示金额：完工/待取机用最终应收，否则用报价合计。
+    pub fn display_fee(&self) -> Cents {
+        if matches!(self.status, RepairStatus::Ready | RepairStatus::Done) || self.final_fee > 0 {
+            self.final_fee
+        } else {
+            self.quoted_fee
+        }
+    }
 }
 #[derive(Clone, Debug)]
 pub struct RepairDetail {
@@ -496,7 +508,23 @@ pub struct PurchaseRow {
     pub supplier: String,
     pub status: String,
     pub total: Cents,
+    /// 下单明细的预计采购金额（数量 × 单价），用于列表展示。
+    pub expected_total: Cents,
+    /// 下单明细总数量。
+    pub total_qty: i64,
+    /// 列表中的配件明细摘要，例如「Apple 16 屏幕总成 ×2」或「A 等3项」。
+    pub item_summary: String,
     pub created_at: String,
+}
+impl PurchaseRow {
+    /// 列表展示金额：草稿用预计采购金额，已入库/部分到货用实收金额，已取消不计。
+    pub fn display_total(&self) -> Cents {
+        match self.status.as_str() {
+            "cancelled" => 0,
+            "draft" => self.expected_total,
+            _ => self.total,
+        }
+    }
 }
 #[derive(Clone, Debug)]
 pub struct PurchaseDetail {
@@ -653,9 +681,13 @@ pub struct Dictionaries {
     pub product_categories: Vec<(String, String)>,
     pub product_brands: Vec<(String, String)>,
     pub product_models: Vec<(String, String)>,
+    pub product_model_brands: Vec<(String, String)>,
+    /// 维修机型品牌字典（独立于机型记录，允许先创建品牌再添加机型）。
+    pub repair_model_brands: Vec<(String, String)>,
     pub product_specifications: Vec<(String, String)>,
     pub repair_project_categories: Vec<(String, String)>,
     pub repair_projects: Vec<(String, String, Cents)>,
+    pub repair_project_meta: Vec<(String, String, String)>,
     pub repair_progresses: Vec<(String, String)>,
     pub income_expense_items: Vec<(String, String, String)>,
     pub notification_templates: Vec<(String, String, String)>,

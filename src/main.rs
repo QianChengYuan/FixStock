@@ -63,7 +63,7 @@ fn main() {
 
     let platform = gpui_kit::platform::current_platform(false);
     gpui_kit::Application::new_inaccessible(platform)
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             let bounds = Bounds::centered(None, size(px(1520.0), px(900.0)), cx);

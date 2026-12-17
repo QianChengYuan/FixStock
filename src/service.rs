@@ -541,14 +541,14 @@ pub fn save_part(
     Ok(())
 }
 
-/// 按手机型号名称查找或补建机型档案，供基础资料手机型号带入维修单使用。
+/// 按维修机型名称查找或补建机型档案，供基础资料维修机型带入维修单使用。
 pub fn ensure_model(pool: &SqlitePool, name: &str) -> Result<Model> {
     let display = name.trim();
-    ensure(!display.is_empty(), "手机型号不能为空")?;
+    ensure(!display.is_empty(), "维修机型不能为空")?;
     let mut conn = pool.get()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let id = resolve_compat_model(&tx, display)?
-        .ok_or_else(|| AppError::msg("手机型号不能为空"))?;
+        .ok_or_else(|| AppError::msg("维修机型不能为空"))?;
     let model = tx.query_row(
         "SELECT id, brand, name FROM models WHERE id=?1",
         [&id],
@@ -1801,7 +1801,7 @@ pub fn list_repairs(
     let status_str = status_filter
         .map(|s| s.as_str().to_string())
         .unwrap_or_default();
-    let sql = "SELECT r.id,r.order_no,COALESCE(c.name,''),COALESCE(m.brand||' '||m.name,''),r.fault_desc,r.status,r.final_fee,COALESCE(u.display_name,''),r.created_at
+    let sql = "SELECT r.id,r.order_no,COALESCE(c.name,''),COALESCE(m.brand||' '||m.name,''),COALESCE(d.imei,''),r.fault_desc,r.status,r.quoted_fee,r.final_fee,COALESCE(u.display_name,''),r.created_at
                FROM repair_orders r LEFT JOIN customers c ON c.id=r.customer_id
                LEFT JOIN devices d ON d.id=r.device_id LEFT JOIN models m ON m.id=d.model_id
                LEFT JOIN users u ON u.id=r.technician
@@ -1817,11 +1817,13 @@ pub fn list_repairs(
             order_no: r.get(1)?,
             customer_name: r.get(2)?,
             device: r.get(3)?,
-            fault_desc: r.get(4)?,
-            status: RepairStatus::parse(&r.get::<_, String>(5)?),
-            final_fee: r.get(6)?,
-            technician_name: r.get(7)?,
-            created_at: r.get(8)?,
+            imei: r.get(4)?,
+            fault_desc: r.get(5)?,
+            status: RepairStatus::parse(&r.get::<_, String>(6)?),
+            quoted_fee: r.get(7)?,
+            final_fee: r.get(8)?,
+            technician_name: r.get(9)?,
+            created_at: r.get(10)?,
         })
     })?;
     rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -2077,14 +2079,36 @@ pub fn delete_supplier(pool: &SqlitePool, auth: &AuthContext, id: &str) -> Resul
 pub fn list_purchases(pool: &SqlitePool, auth: &AuthContext) -> Result<Vec<PurchaseRow>> {
     auth.require(Permission::Purchase)?;
     let conn = pool.get()?;
-    let mut s=conn.prepare("SELECT p.id,p.order_no,COALESCE(s.name,''),p.status,p.total,p.created_at FROM purchase_orders p LEFT JOIN suppliers s ON s.id=p.supplier_id ORDER BY p.created_at DESC LIMIT 500")?;
+    let mut s=conn.prepare(
+        "SELECT p.id,p.order_no,COALESCE(s.name,''),p.status,p.total,p.created_at,
+                COALESCE((SELECT SUM(pi.qty) FROM purchase_items pi WHERE pi.order_id=p.id),0),
+                COALESCE((SELECT SUM(pi.qty*pi.unit_cost) FROM purchase_items pi WHERE pi.order_id=p.id),0),
+                COALESCE((SELECT COALESCE(pt.name,'未知配件') FROM purchase_items pi LEFT JOIN parts pt ON pt.id=pi.part_id WHERE pi.order_id=p.id ORDER BY pi.rowid LIMIT 1),''),
+                (SELECT COUNT(*) FROM purchase_items pi WHERE pi.order_id=p.id)
+         FROM purchase_orders p LEFT JOIN suppliers s ON s.id=p.supplier_id
+         ORDER BY p.created_at DESC LIMIT 500",
+    )?;
     let rows = s.query_map([], |r| {
+        let total_qty: i64 = r.get(6)?;
+        let expected_total: Cents = r.get(7)?;
+        let first_name: String = r.get(8)?;
+        let item_count: i64 = r.get(9)?;
+        let item_summary = if item_count == 0 {
+            "—".to_string()
+        } else if item_count == 1 {
+            format!("{} ×{}", first_name, total_qty)
+        } else {
+            format!("{} 等{}项", first_name, item_count)
+        };
         Ok(PurchaseRow {
             id: r.get(0)?,
             order_no: r.get(1)?,
             supplier: r.get(2)?,
             status: r.get(3)?,
             total: r.get(4)?,
+            expected_total,
+            total_qty,
+            item_summary,
             created_at: r.get(5)?,
         })
     })?;
@@ -3182,6 +3206,13 @@ pub fn list_dictionaries(pool: &SqlitePool) -> Result<Dictionaries> {
         dict_pairs(&conn, "SELECT id,brand_name FROM product_brands ORDER BY brand_name")?;
     d.product_models =
         dict_pairs(&conn, "SELECT id,model_name FROM product_models ORDER BY model_name")?;
+    d.product_model_brands = dict_pairs(
+        &conn,
+        "SELECT pm.id, COALESCE(m.brand,'其他') FROM product_models pm
+         LEFT JOIN models m ON pm.id = 'pm_' || m.id",
+    )?;
+    d.repair_model_brands =
+        dict_pairs(&conn, "SELECT id,brand_name FROM repair_model_brands ORDER BY brand_name")?;
     d.product_specifications = dict_pairs(
         &conn,
         "SELECT id,specification_name FROM product_specifications ORDER BY specification_name",
@@ -3201,6 +3232,21 @@ pub fn list_dictionaries(pool: &SqlitePool) -> Result<Dictionaries> {
         })?;
         for row in rows {
             d.repair_projects.push(row?);
+        }
+    }
+    {
+        let mut s = conn.prepare(
+            "SELECT id, COALESCE(category_id,''), COALESCE(repair_plan,'') FROM repair_projects",
+        )?;
+        let rows = s.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            d.repair_project_meta.push(row?);
         }
     }
     {
@@ -3254,13 +3300,15 @@ fn dict_add_exists(
 }
 
 /// 新增基础资料字典项；`section` 与基础资料子页面序号一致。
-/// `value`：维修项目为工时费（元），收支项目为 income/expense/both，通知模板为模板内容。
+/// `value`：维修项目为工时费（元），收支项目为 income/expense/both，短信模板为模板内容。
+/// `category_id`：新增维修项目时为分类 ID，新增维修机型时为品牌名称。
 pub fn add_dictionary_item(
     pool: &SqlitePool,
     auth: &AuthContext,
     section: usize,
     name: &str,
     value: &str,
+    category_id: &str,
 ) -> Result<()> {
     auth.require(Permission::ManageSettings)?;
     let name = name.trim();
@@ -3268,6 +3316,7 @@ pub fn add_dictionary_item(
     let mut conn = pool.get()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let id = new_id();
+    let mut audit_id = id.clone();
     let now = now_str();
     let label: &str = match section {
         0 => "客户类别",
@@ -3278,25 +3327,25 @@ pub fn add_dictionary_item(
         5 => "收付款方式",
         6 => "配件分类",
         7 => "配件品牌",
-        8 => "手机型号",
+        8 => "维修机型",
         9 => "配件规格",
         10 => "维修项目类别",
         11 => "维修项目",
         12 => "维修进度",
         13 => "收支项目",
-        14 => "通知模板",
+        14 => "短信模板",
         15 => return Err(AppError::msg("操作日志不支持添加")),
+        16 => "维修机型品牌",
         _ => return Err(AppError::msg("未知的基础资料分类")),
     };
     match section {
-        0 | 1 | 2 | 6 | 7 | 8 | 9 | 10 => {
+        0 | 1 | 2 | 6 | 7 | 9 | 10 => {
             let (table, col) = match section {
                 0 => ("customer_categories", "category_name"),
                 1 => ("customer_levels", "level_name"),
                 2 => ("supplier_categories", "category_name"),
                 6 => ("product_categories", "category_name"),
                 7 => ("product_brands", "brand_name"),
-                8 => ("product_models", "model_name"),
                 9 => ("product_specifications", "specification_name"),
                 _ => ("repair_project_categories", "category_name"),
             };
@@ -3305,6 +3354,36 @@ pub fn add_dictionary_item(
                 &format!("INSERT INTO {table}(id,{col}) VALUES(?1,?2)"),
                 params![id, name],
             )?;
+        }
+        8 => {
+            let brand = category_id.trim();
+            ensure(!brand.is_empty(), "请选择机型品牌")?;
+            ensure(
+                model_brand_available(&tx, brand)?,
+                "所选机型品牌不存在，请重新选择",
+            )?;
+            let (display_name, short_name) = model_names(name, brand);
+            ensure(
+                !dict_add_exists(&tx, "product_models", "model_name", &display_name)?,
+                "该品牌下已存在相同机型",
+            )?;
+            let duplicate_model: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM models WHERE brand=?1 AND name=?2)",
+                params![brand, short_name],
+                |r| r.get(0),
+            )?;
+            ensure(!duplicate_model, "该品牌下已存在相同机型")?;
+            let model_id = format!("m_{}", id);
+            let product_model_id = format!("pm_{}", model_id);
+            tx.execute(
+                "INSERT INTO models(id,brand,name) VALUES(?1,?2,?3)",
+                params![model_id, brand, short_name],
+            )?;
+            tx.execute(
+                "INSERT INTO product_models(id,model_name) VALUES(?1,?2)",
+                params![product_model_id, display_name],
+            )?;
+            audit_id = product_model_id;
         }
         3 => {
             ensure(
@@ -3341,6 +3420,12 @@ pub fn add_dictionary_item(
                 !dict_add_exists(&tx, "repair_projects", "project_name", name)?,
                 "维修项目已存在",
             )?;
+            let category_id = category_id.trim();
+            ensure(!category_id.is_empty(), "请选择维修项目分类")?;
+            ensure(
+                dict_table_has(&tx, "repair_project_categories", "id", category_id)?,
+                "所选维修项目分类不存在，请重新选择",
+            )?;
             let cost = if value.trim().is_empty() {
                 0
             } else {
@@ -3348,8 +3433,8 @@ pub fn add_dictionary_item(
             };
             ensure(cost >= 0, "工时费不能为负")?;
             tx.execute(
-                "INSERT INTO repair_projects(id,project_name,labor_cost) VALUES(?1,?2,?3)",
-                params![id, name, cost],
+                "INSERT INTO repair_projects(id,category_id,project_name,labor_cost) VALUES(?1,?2,?3,?4)",
+                params![id, category_id, name, cost],
             )?;
         }
         12 => {
@@ -3381,7 +3466,7 @@ pub fn add_dictionary_item(
         14 => {
             ensure(
                 !dict_add_exists(&tx, "notification_templates", "template_name", name)?,
-                "通知模板已存在",
+                "短信模板已存在",
             )?;
             let content = value.trim();
             ensure(!content.is_empty(), "请输入模板内容")?;
@@ -3390,6 +3475,19 @@ pub fn add_dictionary_item(
                 params![id, name, content],
             )?;
         }
+        16 => {
+            ensure(
+                !dict_add_exists(&tx, "repair_model_brands", "brand_name", name)?
+                    && !dict_table_has(&tx, "models", "brand", name)?,
+                "该品牌已存在",
+            )?;
+            let brand_id = format!("rmb_{}", id);
+            tx.execute(
+                "INSERT INTO repair_model_brands(id,brand_name) VALUES(?1,?2)",
+                params![brand_id, name],
+            )?;
+            audit_id = brand_id;
+        }
         _ => return Err(AppError::msg("未知的基础资料分类")),
     }
     repo::audit(
@@ -3397,7 +3495,7 @@ pub fn add_dictionary_item(
         &auth.user_id,
         "add_dictionary_item",
         "dictionary",
-        &id,
+        &audit_id,
         &format!("新增{}：{}", label, name),
     )?;
     tx.commit()?;
@@ -3421,6 +3519,7 @@ fn dict_table_col(section: usize) -> Option<(&'static str, &'static str)> {
         12 => Some(("repair_progresses", "progress_name")),
         13 => Some(("income_expense_items", "item_name")),
         14 => Some(("notification_templates", "template_name")),
+        16 => Some(("repair_model_brands", "brand_name")),
         _ => None,
     }
 }
@@ -3435,13 +3534,14 @@ fn dict_section_label(section: usize) -> &'static str {
         5 => "收付款方式",
         6 => "配件分类",
         7 => "配件品牌",
-        8 => "手机型号",
+        8 => "维修机型",
         9 => "配件规格",
         10 => "维修项目类别",
         11 => "维修项目",
         12 => "维修进度",
         13 => "收支项目",
-        14 => "通知模板",
+        14 => "短信模板",
+        16 => "维修机型品牌",
         _ => "基础资料",
     }
 }
@@ -3460,6 +3560,59 @@ fn dict_table_has(
     Ok(exists)
 }
 
+/// 新增/编辑维修机型时可选的品牌：注册过的品牌、已有 models 记录中的品牌，
+/// 以及历史孤儿记录仍在使用的「其他」。
+fn model_brand_available(tx: &rusqlite::Transaction, brand: &str) -> Result<bool> {
+    if brand == "其他" {
+        return Ok(true);
+    }
+    Ok(dict_table_has(tx, "repair_model_brands", "brand_name", brand)?
+        || dict_table_has(tx, "models", "brand", brand)?)
+}
+
+/// 返回 `(维修机型显示名, models.name)`。
+/// 用户输入里已带品牌前缀时去掉重复前缀；未带时自动补全，
+/// 让 product_models 中的名称与历史数据（如「华为 Mate 90」）保持一致。
+fn strip_brand_prefix<'a>(name: &'a str, brand: &str) -> &'a str {
+    let name = name.trim();
+    let brand = brand.trim();
+    if !brand.is_empty()
+        && name.len() > brand.len()
+        && name.is_char_boundary(brand.len())
+        && name[..brand.len()].eq_ignore_ascii_case(brand)
+        && name[brand.len()..]
+            .chars()
+            .next()
+            .map(|c| c.is_whitespace())
+            .unwrap_or(false)
+    {
+        let rest = name[brand.len()..].trim();
+        if !rest.is_empty() {
+            return rest;
+        }
+    }
+    name
+}
+
+fn model_names(name: &str, brand: &str) -> (String, String) {
+    let brand = brand.trim();
+    let short = strip_brand_prefix(name.trim(), brand);
+    (format!("{brand} {short}"), short.to_string())
+}
+
+fn linked_model_id(
+    tx: &rusqlite::Transaction,
+    product_model_id: &str,
+) -> Result<Option<String>> {
+    Ok(tx
+        .query_row(
+            "SELECT id FROM models WHERE 'pm_' || id = ?1",
+            [product_model_id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 /// 编辑基础资料字典项；`id` 为对应子页面中的记录主键。
 pub fn update_dictionary_item(
     pool: &SqlitePool,
@@ -3468,6 +3621,7 @@ pub fn update_dictionary_item(
     id: &str,
     name: &str,
     value: &str,
+    category_id: &str,
 ) -> Result<()> {
     auth.require(Permission::ManageSettings)?;
     let (table, col) = dict_table_col(section)
@@ -3485,12 +3639,17 @@ pub fn update_dictionary_item(
         |r| r.get(0),
     )?;
     ensure(exists, "记录不存在或已被删除")?;
-    let duplicate: bool = tx.query_row(
-        &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {col}=?1 AND id<>?2)"),
-        params![name, id],
-        |r| r.get(0),
-    )?;
-    ensure(!duplicate, "该名称已存在")?;
+    if section != 8 {
+        let duplicate: bool = tx.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {col}=?1 AND id<>?2)"),
+            params![name, id],
+            |r| r.get(0),
+        )?;
+        ensure(
+            !duplicate,
+            if section == 16 { "该品牌已存在" } else { "该名称已存在" },
+        )?;
+    }
     match section {
         3 | 4 => {
             let now = now_str();
@@ -3499,6 +3658,76 @@ pub fn update_dictionary_item(
                 params![id, name, now],
             )?;
         }
+        8 => {
+            let brand = category_id.trim();
+            ensure(!brand.is_empty(), "请选择机型品牌")?;
+            ensure(
+                model_brand_available(&tx, brand)?,
+                "所选机型品牌不存在，请重新选择",
+            )?;
+            let linked_model = linked_model_id(&tx, id)?;
+            // 编辑时表单回显的是带旧品牌前缀的全名；换品牌后先去掉旧前缀，
+            // 避免出现「新品牌 旧品牌 机型名」这样的重复名称。
+            let mut effective_name = name.trim().to_string();
+            if let Some(model_id) = linked_model.as_deref() {
+                let old_brand: String = tx.query_row(
+                    "SELECT brand FROM models WHERE id=?1",
+                    [model_id],
+                    |r| r.get(0),
+                )?;
+                if old_brand != brand {
+                    let stripped = strip_brand_prefix(&effective_name, &old_brand);
+                    if stripped != effective_name {
+                        effective_name = stripped.trim().to_string();
+                    }
+                }
+            }
+            let (display_name, short_name) = model_names(&effective_name, brand);
+            let duplicate_display: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM product_models WHERE model_name=?1 AND id<>?2)",
+                params![display_name, id],
+                |r| r.get(0),
+            )?;
+            ensure(!duplicate_display, "该品牌下已存在相同机型")?;
+            if let Some(model_id) = linked_model {
+                let duplicate_model: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM models WHERE brand=?1 AND name=?2 AND id<>?3)",
+                    params![brand, short_name, model_id],
+                    |r| r.get(0),
+                )?;
+                ensure(!duplicate_model, "该品牌下已存在相同机型")?;
+                tx.execute(
+                    "UPDATE models SET brand=?2, name=?3 WHERE id=?1",
+                    params![model_id, brand, short_name],
+                )?;
+                tx.execute(
+                    "UPDATE product_models SET model_name=?2 WHERE id=?1",
+                    params![id, display_name],
+                )?;
+            } else {
+                // 兼容旧版本只写 product_models 的孤儿记录：补齐 models 并迁移引用。
+                let duplicate_model: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM models WHERE brand=?1 AND name=?2)",
+                    params![brand, short_name],
+                    |r| r.get(0),
+                )?;
+                ensure(!duplicate_model, "该品牌下已存在相同机型")?;
+                let model_id = format!("m_{}", id);
+                let new_product_model_id = format!("pm_{}", model_id);
+                tx.execute(
+                    "INSERT INTO models(id,brand,name) VALUES(?1,?2,?3)",
+                    params![model_id, brand, short_name],
+                )?;
+                tx.execute(
+                    "UPDATE product_models SET id=?2, model_name=?3 WHERE id=?1",
+                    params![id, new_product_model_id, display_name],
+                )?;
+                tx.execute(
+                    "UPDATE parts SET model_id=?2 WHERE model_id=?1",
+                    params![id, new_product_model_id],
+                )?;
+            }
+        }
         11 => {
             let cost = if value.trim().is_empty() {
                 0
@@ -3506,9 +3735,15 @@ pub fn update_dictionary_item(
                 parse_money_cents(value).ok_or_else(|| AppError::msg("工时费格式不正确"))?
             };
             ensure(cost >= 0, "工时费不能为负")?;
+            let category_id = category_id.trim();
+            ensure(!category_id.is_empty(), "请选择维修项目分类")?;
+            ensure(
+                dict_table_has(&tx, "repair_project_categories", "id", category_id)?,
+                "所选维修项目分类不存在，请重新选择",
+            )?;
             tx.execute(
-                "UPDATE repair_projects SET project_name=?2, labor_cost=?3 WHERE id=?1",
-                params![id, name, cost],
+                "UPDATE repair_projects SET category_id=?2, project_name=?3, labor_cost=?4 WHERE id=?1",
+                params![id, category_id, name, cost],
             )?;
         }
         13 => {
@@ -3529,6 +3764,27 @@ pub fn update_dictionary_item(
                 "UPDATE notification_templates SET template_name=?2, template_content=?3 WHERE id=?1",
                 params![id, name, content],
             )?;
+        }
+        16 => {
+            let old_brand: String = tx.query_row(
+                "SELECT brand_name FROM repair_model_brands WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )?;
+            if old_brand != name {
+                ensure(
+                    !dict_table_has(&tx, "models", "brand", name)?,
+                    "该品牌已存在",
+                )?;
+                tx.execute(
+                    "UPDATE models SET brand=?2 WHERE brand=?1",
+                    params![old_brand, name],
+                )?;
+                tx.execute(
+                    "UPDATE repair_model_brands SET brand_name=?2 WHERE id=?1",
+                    params![id, name],
+                )?;
+            }
         }
         _ => {
             tx.execute(
@@ -3572,6 +3828,25 @@ pub fn delete_dictionary_item(
         )
         .optional()?;
     let name = name.ok_or_else(|| AppError::msg("记录不存在或已被删除"))?;
+    let linked_model = if section == 8 {
+        linked_model_id(&tx, id)?
+    } else {
+        None
+    };
+    if let Some(model_id) = &linked_model {
+        for (ref_table, ref_col) in [("devices", "model_id"), ("part_compat", "model_id")] {
+            ensure(
+                !dict_table_has(&tx, ref_table, ref_col, model_id)?,
+                "该维修机型已被业务数据引用，无法删除",
+            )?;
+        }
+    }
+    if section == 16 {
+        ensure(
+            !dict_table_has(&tx, "models", "brand", &name)?,
+            "该品牌下仍有维修机型，无法删除",
+        )?;
+    }
     match section {
         6 => ensure(
             !dict_table_has(&tx, "parts", "category", &name)?,
@@ -3618,6 +3893,9 @@ pub fn delete_dictionary_item(
     }
     tx.execute(&format!("DELETE FROM {table} WHERE id=?1"), params![id])
         .map_err(|e| AppError::msg(format!("{label}删除失败：{e}")))?;
+    if let Some(model_id) = &linked_model {
+        tx.execute("DELETE FROM models WHERE id=?1", params![model_id])?;
+    }
     repo::audit(
         &tx,
         &auth.user_id,
@@ -3852,18 +4130,20 @@ pub fn dashboard(pool: &SqlitePool, auth: &AuthContext) -> Result<DashboardData>
         }
     }
     {
-        let mut s=conn.prepare("SELECT r.id,r.order_no,COALESCE(c.name,''),COALESCE(m.brand||' '||m.name,''),r.fault_desc,r.status,r.final_fee,COALESCE(u.display_name,''),r.created_at FROM repair_orders r LEFT JOIN customers c ON c.id=r.customer_id LEFT JOIN devices d ON d.id=r.device_id LEFT JOIN models m ON m.id=d.model_id LEFT JOIN users u ON u.id=r.technician ORDER BY r.created_at DESC LIMIT 8")?;
+        let mut s=conn.prepare("SELECT r.id,r.order_no,COALESCE(c.name,''),COALESCE(m.brand||' '||m.name,''),COALESCE(d.imei,''),r.fault_desc,r.status,r.quoted_fee,r.final_fee,COALESCE(u.display_name,''),r.created_at FROM repair_orders r LEFT JOIN customers c ON c.id=r.customer_id LEFT JOIN devices d ON d.id=r.device_id LEFT JOIN models m ON m.id=d.model_id LEFT JOIN users u ON u.id=r.technician ORDER BY r.created_at DESC LIMIT 8")?;
         for row in s.query_map([], |r| {
             Ok(RepairRow {
                 id: r.get(0)?,
                 order_no: r.get(1)?,
                 customer_name: r.get(2)?,
                 device: r.get(3)?,
-                fault_desc: r.get(4)?,
-                status: RepairStatus::parse(&r.get::<_, String>(5)?),
-                final_fee: r.get(6)?,
-                technician_name: r.get(7)?,
-                created_at: r.get(8)?,
+                imei: r.get(4)?,
+                fault_desc: r.get(5)?,
+                status: RepairStatus::parse(&r.get::<_, String>(6)?),
+                quoted_fee: r.get(7)?,
+                final_fee: r.get(8)?,
+                technician_name: r.get(9)?,
+                created_at: r.get(10)?,
             })
         })? {
             d.recent_repairs.push(row?);

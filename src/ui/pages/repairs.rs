@@ -4,7 +4,6 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::InputEvent;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::{h_flex, v_flex, Sizable};
-use gpui_kit::InteractiveElement;
 
 use crate::ui::*;
 use crate::ui::App;
@@ -242,7 +241,7 @@ impl App {
             )
             .child(
                 Button::new("rep-refresh")
-                    .ghost()
+                    .secondary()
                     .label("刷新")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.refresh();
@@ -256,24 +255,10 @@ impl App {
         for (idx, label) in tabs.iter().enumerate() {
             let active = self.repair.repair_tab == idx;
             let i = idx;
-            tab_row = tab_row.child(
-                div()
-                    .px(px(12.))
-                    .py(px(8.))
-                    .cursor_pointer()
-                    .border_b_2()
-                    .border_color(if active { p.primary } else { p.border })
-                    .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                        this.repair.repair_tab = i;
-                        cx.notify();
-                    }))
-                    .child(
-                        Label::new(*label)
-                            .text_size(px(13.))
-                            .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                            .text_color(if active { p.primary } else { p.muted }),
-                    ),
-            );
+            tab_row = tab_row.child(underline_tab(&p, label, active, cx.listener(move |this, _, _, cx| {
+                this.repair.repair_tab = i;
+                cx.notify();
+            })));
         }
 
         let mut engineers: Vec<String> = self
@@ -342,6 +327,7 @@ impl App {
                 keyword.is_empty()
                     || r.order_no.contains(&keyword)
                     || r.device.contains(&keyword)
+                    || r.imei.contains(&keyword)
                     || r.fault_desc.contains(&keyword)
                     || r.customer_name.contains(&keyword)
                     || r.technician_name.contains(&keyword)
@@ -366,7 +352,7 @@ impl App {
                 text_cell(&p, r.customer_name.clone(), 52., p.text),
                 text_cell(&p, r.technician_name.clone(), 48., p.text),
                 pill_cell(&p, r.status.label(), 66., p.status(r.status)),
-                text_cell(&p, fmt_money(r.final_fee), 62., p.text),
+                text_cell(&p, fmt_money(r.display_fee()), 62., p.text),
                 div().w(px(48.)).flex_shrink_0().child(
                     Button::new(format!("view-{}", r.id))
                         .ghost()
@@ -435,16 +421,16 @@ impl App {
                     .w_full()
                     .items_center()
                     .gap(px(6.))
-                    .child(Label::new(r.order_no.clone()).text_size(px(12.)).text_color(p.primary))
-                    .child(Label::new(status.label()).text_size(px(11.)).text_color(p.status(status)))
+                    .child(Label::new(r.order_no.clone()).text_size(px(TEXT_AUX)).text_color(p.primary))
+                    .child(Label::new(status.label()).text_size(px(TEXT_MICRO)).text_color(p.status(status)))
                     .child(div().flex_1())
-                    .child(Label::new(r.customer_name.clone()).text_size(px(11.)).text_color(p.muted)),
+                    .child(Label::new(r.customer_name.clone()).text_size(px(TEXT_MICRO)).text_color(p.muted)),
             )
-            .child(Label::new("机型型号 · IMEI").text_size(px(11.)).text_color(p.muted))
+            .child(Label::new("机型型号 · IMEI").text_size(px(TEXT_MICRO)).text_color(p.muted))
             .child(Label::new(r.device.clone()).text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(p.text))
-            .child(Label::new("检测结论").text_size(px(11.)).text_color(p.muted))
-            .child(Label::new(r.fault_desc.clone()).text_size(px(13.)).text_color(p.text))
-            .child(Label::new("维修配件清单").text_size(px(11.)).text_color(p.muted));
+            .child(Label::new("检测结论").text_size(px(TEXT_MICRO)).text_color(p.muted))
+            .child(Label::new(r.fault_desc.clone()).text_size(px(TEXT_BODY)).text_color(p.text))
+            .child(Label::new("维修配件清单").text_size(px(TEXT_MICRO)).text_color(p.muted));
         if let Some(d) = detail {
             let can_edit_consume = self
                 .session
@@ -475,7 +461,7 @@ impl App {
                     .items_center()
                     .gap(px(6.))
                     .flex_shrink_0()
-                    .child(Label::new(qty_text).text_size(px(11.)).text_color(p.muted));
+                    .child(Label::new(qty_text).text_size(px(TEXT_MICRO)).text_color(p.muted));
                 if editable_status && remaining > 0 {
                     let usage_id = u.id.clone();
                     let part_id = u.part_id.clone().unwrap_or_default();
@@ -501,7 +487,7 @@ impl App {
                         .gap(px(8.))
                         .child(
                             Label::new(u.name.clone())
-                                .text_size(px(12.))
+                                .text_size(px(TEXT_AUX))
                                 .text_color(p.text)
                                 .flex_1()
                                 .min_w(px(0.))
@@ -511,11 +497,11 @@ impl App {
                 );
             }
             if d.usage_details.is_empty() {
-                body = body.child(Label::new("暂未领料").text_size(px(12.)).text_color(p.muted));
+                body = body.child(Label::new("暂未领料").text_size(px(TEXT_AUX)).text_color(p.muted));
             }
-            body = body.child(Label::new("费用明细").text_size(px(11.)).text_color(p.muted));
+            body = body.child(Label::new("费用明细").text_size(px(TEXT_MICRO)).text_color(p.muted));
             if d.quote.is_empty() {
-                body = body.child(Label::new("暂未报价").text_size(px(12.)).text_color(p.muted));
+                body = body.child(Label::new("暂未报价").text_size(px(TEXT_AUX)).text_color(p.muted));
             }
             for (name, qty, price, _, _) in &d.quote {
                 body = body.child(
@@ -525,7 +511,7 @@ impl App {
                         .gap(px(8.))
                         .child(
                             Label::new(name.clone())
-                                .text_size(px(12.))
+                                .text_size(px(TEXT_AUX))
                                 .text_color(p.text)
                                 .flex_1()
                                 .min_w(px(0.))
@@ -534,7 +520,7 @@ impl App {
                         .child(
                             Label::new(format!("×{qty}  {}", fmt_money(*price * *qty)))
                                 .flex_shrink_0()
-                                .text_size(px(11.))
+                                .text_size(px(TEXT_MICRO))
                                 .text_color(p.muted),
                         ),
                 );
@@ -549,7 +535,7 @@ impl App {
                 h_flex()
                     .w_full()
                     .justify_between()
-                    .child(Label::new("应收合计").text_size(px(13.)).text_color(p.text))
+                    .child(Label::new("应收合计").text_size(px(TEXT_BODY)).text_color(p.text))
                     .child(
                         Label::new(fmt_money(payable))
                             .text_size(px(18.))
@@ -561,18 +547,18 @@ impl App {
                 h_flex()
                     .w_full()
                     .justify_between()
-                    .child(Label::new("已收净额").text_size(px(12.)).text_color(p.muted))
-                    .child(Label::new(fmt_money(d.paid)).text_size(px(12.)).text_color(p.success)),
+                    .child(Label::new("已收净额").text_size(px(TEXT_AUX)).text_color(p.muted))
+                    .child(Label::new(fmt_money(d.paid)).text_size(px(TEXT_AUX)).text_color(p.success)),
             );
             if status == RepairStatus::Ready {
                 body = body.child(
                     h_flex()
                         .w_full()
                         .justify_between()
-                        .child(Label::new("待收余额").text_size(px(12.)).text_color(p.muted))
+                        .child(Label::new("待收余额").text_size(px(TEXT_AUX)).text_color(p.muted))
                         .child(
                             Label::new(fmt_money((d.final_fee - d.paid).max(0)))
-                                .text_size(px(12.))
+                                .text_size(px(TEXT_AUX))
                                 .text_color(p.warning),
                         ),
                 );
@@ -580,12 +566,12 @@ impl App {
             if let Some(end) = &d.warranty_end {
                 body = body.child(
                     Label::new(format!("质保有效期至 {}", end.chars().take(10).collect::<String>()))
-                        .text_size(px(11.))
+                        .text_size(px(TEXT_MICRO))
                         .text_color(p.cyan),
                 );
             }
             if !d.payments.is_empty() {
-                body = body.child(Label::new("收退款记录").text_size(px(11.)).text_color(p.muted));
+                body = body.child(Label::new("收退款记录").text_size(px(TEXT_MICRO)).text_color(p.muted));
                 for pay in &d.payments {
                     body = body.child(
                         Label::new(format!(
@@ -595,14 +581,14 @@ impl App {
                             fmt_money(pay.amount),
                             pay.note
                         ))
-                        .text_size(px(11.))
+                        .text_size(px(TEXT_MICRO))
                         .text_color(p.muted)
                         .w_full()
                         .truncate(),
                     );
                 }
             }
-            body = body.child(Label::new("进度时间轴").text_size(px(11.)).text_color(p.muted));
+            body = body.child(Label::new("进度时间轴").text_size(px(TEXT_MICRO)).text_color(p.muted));
             for (from, to, note) in d.logs.iter().rev().take(6) {
                 let from_label = if from.is_empty() {
                     "新建".to_string()
@@ -620,7 +606,7 @@ impl App {
                             Label::new(format!("{from_label} → {to_label} · {note}"))
                                 .flex_1()
                                 .min_w(px(0.))
-                                .text_size(px(11.))
+                                .text_size(px(TEXT_MICRO))
                                 .text_color(p.muted),
                         ),
                 );
@@ -628,7 +614,7 @@ impl App {
         } else {
             body = body.child(
                 Label::new("正在加载费用明细，请稍候或重新点击「查看」")
-                    .text_size(px(12.))
+                    .text_size(px(TEXT_AUX))
                     .text_color(p.muted),
             );
         }
@@ -644,7 +630,7 @@ impl App {
                     .gap(px(4.))
                     .child(
                         Label::new(format!("完工应收金额{}", quoted_hint))
-                            .text_size(px(11.))
+                            .text_size(px(TEXT_MICRO))
                             .text_color(p.muted),
                     )
                     .child(div().w_full().child(self.input_el("repair_fee"))),
@@ -791,7 +777,7 @@ impl App {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let id = rid_pickup.clone();
                         if due > 0 {
-                            this.toast.message = Some(format!(
+                            this.toast.error(format!(
                                 "尚有未收尾款 {}，请先收清后再确认取机",
                                 fmt_money(due)
                             ));
@@ -828,12 +814,12 @@ impl App {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let fee_text = this.text("repair_fee", cx);
                         let Some(fee) = parse_money_cents(&fee_text) else {
-                            this.toast.message = Some("完工应收金额格式不正确".into());
+                            this.toast.error("完工应收金额格式不正确");
                             cx.notify();
                             return;
                         };
                         if fee < 0 {
-                            this.toast.message = Some("完工应收金额不能为负".into());
+                            this.toast.error("完工应收金额不能为负");
                             cx.notify();
                             return;
                         }
@@ -930,7 +916,7 @@ impl App {
                     .ghost()
                     .label("通知取机")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.toast.message = Some("已通知客户取机".into());
+                        this.toast.success("已通知客户取机");
                         cx.notify();
                     })),
             );

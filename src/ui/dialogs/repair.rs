@@ -39,15 +39,15 @@ impl App {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(Label::new(mark).text_size(px(11.)).text_color(if active || done {
-                                    color(0xffffff)
+                                .child(Label::new(mark).text_size(px(TEXT_MICRO)).text_color(if active || done {
+                                    p.on_accent
                                 } else {
                                     tone
                                 })),
                         )
                         .child(
                             Label::new(*label)
-                                .text_size(px(12.))
+                                .text_size(px(TEXT_AUX))
                                 .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                                 .text_color(if active { p.primary } else if done { p.text } else { p.muted }),
                         ),
@@ -84,12 +84,12 @@ impl App {
                                         .justify_between()
                                         .child(
                                             Label::new("客户姓名")
-                                                .text_size(px(12.))
+                                                .text_size(px(TEXT_AUX))
                                                 .text_color(p.muted),
                                         )
                                         .child(
                                             Button::new("repair-pick-customer")
-                                                .ghost()
+                                                .secondary()
                                                 .small()
                                                 .label("从已有客户选择")
                                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -127,14 +127,14 @@ impl App {
                                         ),
                                 )
                                 .child(self.input_el("rep_customer"))
-                                .child(Label::new("联系电话").text_size(px(12.)).text_color(p.muted))
+                                .child(Label::new("联系电话").text_size(px(TEXT_AUX)).text_color(p.muted))
                                 .child(self.input_el("rep_phone")),
                         )
                         .child(
                             v_flex()
                                 .flex_1()
                                 .gap(px(10.))
-                                .child(Label::new("客户类型").text_size(px(12.)).text_color(p.muted))
+                                .child(Label::new("客户类型").text_size(px(TEXT_AUX)).text_color(p.muted))
                                 .child(cycle_button(&p, ctype, cx.listener(|this, _, _, cx| {
                                     let opts = ["个人", "企业", "老客户"];
                                     let cur = this.repair.repair_customer_type.clone();
@@ -144,7 +144,7 @@ impl App {
                                     };
                                     cx.notify();
                                 })))
-                                .child(Label::new("送修渠道").text_size(px(12.)).text_color(p.muted))
+                                .child(Label::new("送修渠道").text_size(px(TEXT_AUX)).text_color(p.muted))
                                 .child(cycle_button(&p, channel, cx.listener(|this, _, _, cx| {
                                     let opts = ["到店", "预约", "线上"];
                                     let cur = this.repair.repair_channel.clone();
@@ -173,19 +173,19 @@ impl App {
                             .justify_between()
                             .child(
                                 Label::new("手机品牌 / 机型")
-                                    .text_size(px(12.))
+                                    .text_size(px(TEXT_AUX))
                                     .text_color(p.muted),
                             )
                             .child(
                                 Button::new("repair-pick-device")
-                                    .ghost()
+                                    .secondary()
                                     .small()
                                     .label("从已有设备选择")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.send(Task::ListDictionaries);
                                         this.ensure_input(
                                             "rep_dev_kw",
-                                            "搜索手机型号",
+                                            "搜索维修机型",
                                             "",
                                             false,
                                             window,
@@ -218,9 +218,9 @@ impl App {
                         }
                         cx.notify();
                     })))
-                    .child(Label::new("IMEI / 序列号").text_size(px(12.)).text_color(p.muted))
+                    .child(Label::new("IMEI / 序列号").text_size(px(TEXT_AUX)).text_color(p.muted))
                     .child(div().w_full().child(self.input_el("rep_imei")))
-                    .child(Label::new("故障描述").text_size(px(12.)).text_color(p.muted))
+                    .child(Label::new("故障描述").text_size(px(TEXT_AUX)).text_color(p.muted))
                     .child(div().w_full().child(self.input_el("rep_fault")))
                     .child(placeholder(&p, "＋ 点击上传故障照片（本地演示）"));
             }
@@ -245,10 +245,10 @@ impl App {
                             .w_full()
                             .items_center()
                             .gap(px(10.))
-                            .child(Label::new(label).text_size(px(12.)).text_color(p.muted).w(px(60.)))
+                            .child(Label::new(label).text_size(px(TEXT_AUX)).text_color(p.muted).w(px(60.)))
                             .child(
                                 Label::new(value)
-                                    .text_size(px(12.))
+                                    .text_size(px(TEXT_AUX))
                                     .text_color(p.text)
                                     .flex_1()
                                     .min_w(px(0.))
@@ -258,7 +258,7 @@ impl App {
                 }
                 body = body.child(
                     Label::new("工单创建后进入待检测状态，费用将在检测报价环节确认。")
-                        .text_size(px(11.))
+                        .text_size(px(TEXT_MICRO))
                         .text_color(p.muted),
                 );
             }
@@ -279,7 +279,7 @@ impl App {
         if step > 0 {
             footer = footer.child(
                 Button::new("prev-step")
-                    .ghost()
+                    .secondary()
                     .label("上一步")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.repair.repair_step = this.repair.repair_step.saturating_sub(1);
@@ -289,7 +289,7 @@ impl App {
         }
         footer = footer.child(
             Button::new("cancel-repair")
-                .ghost()
+                .secondary()
                 .label("取消")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.repair.show_repair = false;
@@ -310,19 +310,19 @@ impl App {
                                 if this.text("rep_customer", cx).trim().is_empty()
                                     || this.text("rep_phone", cx).trim().is_empty()
                                 {
-                                    this.toast.message = Some("客户姓名与联系电话必填".into());
+                                    this.toast.error("客户姓名与联系电话必填");
                                     cx.notify();
                                     return;
                                 }
                             }
                             1 => {
                                 if this.data.models.get(this.repair.repair_form_model_idx).is_none() {
-                                    this.toast.message = Some("请选择机型".into());
+                                    this.toast.error("请选择机型");
                                     cx.notify();
                                     return;
                                 }
                                 if this.text("rep_fault", cx).trim().is_empty() {
-                                    this.toast.message = Some("请填写故障描述".into());
+                                    this.toast.error("请填写故障描述");
                                     cx.notify();
                                     return;
                                 }
@@ -344,7 +344,7 @@ impl App {
                         let fault_desc = this.text("rep_fault", cx).trim().to_string();
                         let imei = this.text("rep_imei", cx).trim().to_string();
                         if customer_name.is_empty() || phone.is_empty() || fault_desc.is_empty() {
-                            this.toast.message = Some("客户、手机号与故障描述必填".into());
+                            this.toast.error("客户、手机号与故障描述必填");
                             cx.notify();
                             return;
                         }
@@ -360,7 +360,7 @@ impl App {
                             this.send(Task::CreateRepair { auth, draft });
                             this.repair.show_repair = false;
                         } else {
-                            this.toast.message = Some("请选择机型后再创建工单".into());
+                            this.toast.error("请选择机型后再创建工单");
                         }
                         cx.notify();
                     })),
@@ -439,7 +439,7 @@ impl App {
                     .child(
                         div().w(px(14.)).child(
                             Label::new("＋")
-                                .text_size(px(12.))
+                                .text_size(px(TEXT_AUX))
                                 .text_color(p.muted),
                         ),
                     )
@@ -450,13 +450,13 @@ impl App {
                             .gap(px(2.))
                             .child(
                                 Label::new(c.name.clone())
-                                    .text_size(px(12.))
+                                    .text_size(px(TEXT_AUX))
                                     .text_color(p.text)
                                     .truncate(),
                             )
                             .child(
                                 Label::new(sub_line)
-                                    .text_size(px(10.))
+                                    .text_size(px(TEXT_MICRO))
                                     .text_color(p.muted)
                                     .truncate(),
                             ),
@@ -471,7 +471,7 @@ impl App {
             };
             list = list.child(
                 div().px(px(10.)).py(px(14.)).child(
-                    Label::new(msg).text_size(px(12.)).text_color(p.muted),
+                    Label::new(msg).text_size(px(TEXT_AUX)).text_color(p.muted),
                 ),
             );
         }
@@ -483,13 +483,13 @@ impl App {
                     .gap(px(4.))
                     .child(
                         Label::new("选择已有客户")
-                            .text_size(px(18.))
+                            .text_size(px(TEXT_MODAL_TITLE))
                             .font_weight(FontWeight::BOLD)
                             .text_color(p.text),
                     )
                     .child(
                         Label::new("按姓名、电话或联系人搜索，点击后自动填入客户姓名与联系电话")
-                            .text_size(px(12.))
+                            .text_size(px(TEXT_AUX))
                             .text_color(p.muted),
                     ),
             )
@@ -509,30 +509,20 @@ impl App {
             .gap(px(8.))
             .child(
                 Label::new(format!("共 {} 位客户", total))
-                    .text_size(px(12.))
+                    .text_size(px(TEXT_AUX))
                     .text_color(p.muted),
             )
             .child(div().flex_1())
             .child(
                 Button::new("repair-cust-picker-done")
-                    .ghost()
+                    .secondary()
                     .label("返回工单")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.repair.show_repair_customer_picker = false;
                         cx.notify();
                     })),
             );
-        v_flex()
-            .w_full()
-            .max_w(px(520.))
-            .max_h(px(600.))
-            .rounded(px(18.))
-            .bg(p.surface)
-            .border_1()
-            .border_color(p.border)
-            .shadow_lg()
-            .p(px(22.))
-            .gap(px(14.))
+        dialog_card(&p, 520., 600.)
             .child(header)
             .child(div().w_full().child(self.input_el("rep_cust_kw")))
             .child(
@@ -556,21 +546,41 @@ impl App {
         cx: &mut gpui_kit::Context<Self>,
     ) -> AnyElement {
         let p = Palette::new(self.dark);
-        self.ensure_input("rep_dev_kw", "搜索手机型号", "", false, window, cx);
+        self.ensure_input("rep_dev_kw", "搜索维修机型", "", false, window, cx);
         let kw = self.text("rep_dev_kw", cx).trim().to_lowercase();
-        let all_models: Vec<(String, String)> = self.dictionary.dicts.product_models.clone();
-        let total = all_models.len();
-        let models: Vec<(String, String)> = all_models
-            .into_iter()
-            .filter(|(_, name)| kw.is_empty() || name.to_lowercase().contains(&kw))
-            .collect();
-        let empty = models.is_empty();
+        // 机型字典已有 2000+ 条：只收集当前要渲染的前 200 条，
+        // 其余记录只计数、不克隆，也无需为全部机型建三份索引。
+        const PICKER_LIMIT: usize = 200;
+        let total = self.dictionary.dicts.product_models.len();
         let current_idx = self.repair.repair_form_model_idx;
+        let (current_full, current_short, current_id) = match self.data.models.get(current_idx) {
+            Some(m) => (
+                format!("{} {}", m.brand.trim(), m.name.trim())
+                    .trim()
+                    .to_lowercase(),
+                m.name.trim().to_lowercase(),
+                m.id.trim().to_lowercase(),
+            ),
+            None => (String::new(), String::new(), String::new()),
+        };
+        let mut matched_total = 0usize;
+        let mut models: Vec<String> = Vec::with_capacity(PICKER_LIMIT);
+        for (_, model_name) in &self.dictionary.dicts.product_models {
+            if !kw.is_empty() && !model_name.to_lowercase().contains(&kw) {
+                continue;
+            }
+            matched_total += 1;
+            if models.len() < PICKER_LIMIT {
+                models.push(model_name.trim().to_string());
+            }
+        }
+        let shown_count = models.len();
+        let empty = models.is_empty();
         let mut list = v_flex().w_full().gap(px(2.));
-        for (_, model_name) in models {
-            let display = model_name.trim().to_string();
-            let idx = self.find_model_idx(&display);
-            let selected = idx == Some(current_idx);
+        for display in models {
+            let key = display.to_lowercase();
+            let selected = !key.is_empty()
+                && (key == current_full || key == current_short || key == current_id);
             let picked = display.clone();
             list = list.child(
                 h_flex()
@@ -593,8 +603,7 @@ impl App {
                             if let Some(found) = this.find_model_idx(&picked) {
                                 this.repair.repair_form_model_idx = found;
                             } else {
-                                this.toast.message =
-                                    Some("未能带入该手机型号，请到「基础资料 → 手机型号」重新维护".into());
+                                this.toast.error("未能带入该维修机型，请到「基础资料 → 维修机型」重新维护");
                             }
                             this.repair.show_repair_device_picker = false;
                             cx.notify();
@@ -603,34 +612,34 @@ impl App {
                     .child(
                         div().w(px(14.)).child(
                             Label::new(if selected { "✓" } else { "＋" })
-                                .text_size(px(12.))
+                                .text_size(px(TEXT_AUX))
                                 .text_color(if selected { p.primary } else { p.muted }),
                         ),
                     )
                     .child(
                         Label::new(display)
-                            .text_size(px(12.))
+                            .text_size(px(TEXT_AUX))
                             .text_color(if selected { p.primary } else { p.text })
                             .flex_1()
                             .min_w(px(0.))
                             .truncate(),
                     )
                     .child(
-                        Label::new("手机型号")
-                            .text_size(px(10.))
+                        Label::new("维修机型")
+                            .text_size(px(TEXT_MICRO))
                             .text_color(p.muted),
                     ),
             );
         }
         if empty {
             let msg = if total == 0 {
-                "暂无手机型号，可先到「基础资料 → 手机型号」维护"
+                "暂无维修机型，可先到「基础资料 → 维修机型」维护"
             } else {
-                "暂无匹配手机型号，可调整关键词或到「基础资料 → 手机型号」维护"
+                "暂无匹配维修机型，可调整关键词或到「基础资料 → 维修机型」维护"
             };
             list = list.child(
                 div().px(px(10.)).py(px(14.)).child(
-                    Label::new(msg).text_size(px(12.)).text_color(p.muted),
+                    Label::new(msg).text_size(px(TEXT_AUX)).text_color(p.muted),
                 ),
             );
         }
@@ -641,14 +650,14 @@ impl App {
                 v_flex()
                     .gap(px(4.))
                     .child(
-                        Label::new("选择已有手机型号")
-                            .text_size(px(18.))
+                        Label::new("选择已有维修机型")
+                            .text_size(px(TEXT_MODAL_TITLE))
                             .font_weight(FontWeight::BOLD)
                             .text_color(p.text),
                     )
                     .child(
-                        Label::new("列表来自「基础资料 → 手机型号」，点击后填入维修单机型")
-                            .text_size(px(12.))
+                        Label::new("列表来自「基础资料 → 维修机型」，点击后填入维修单机型")
+                            .text_size(px(TEXT_AUX))
                             .text_color(p.muted),
                     ),
             )
@@ -667,31 +676,27 @@ impl App {
             .items_center()
             .gap(px(8.))
             .child(
-                Label::new(format!("共 {} 个手机型号", total))
-                    .text_size(px(12.))
+                Label::new(format!(
+                    "共 {} 个维修机型，匹配 {} 个，显示 {} 个{}",
+                    total,
+                    matched_total,
+                    shown_count,
+                    if kw.is_empty() { "（可输入关键词筛选）" } else { "" }
+                ))
+                    .text_size(px(TEXT_AUX))
                     .text_color(p.muted),
             )
             .child(div().flex_1())
             .child(
                 Button::new("repair-dev-picker-done")
-                    .ghost()
+                    .secondary()
                     .label("返回工单")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.repair.show_repair_device_picker = false;
                         cx.notify();
                     })),
             );
-        v_flex()
-            .w_full()
-            .max_w(px(560.))
-            .max_h(px(600.))
-            .rounded(px(18.))
-            .bg(p.surface)
-            .border_1()
-            .border_color(p.border)
-            .shadow_lg()
-            .p(px(22.))
-            .gap(px(14.))
+        dialog_card(&p, 560., 600.)
             .child(header)
             .child(div().w_full().child(self.input_el("rep_dev_kw")))
             .child(
@@ -717,7 +722,7 @@ impl App {
                 .w_full()
                 .items_center()
                 .gap(px(10.))
-                .child(Label::new(label).text_size(px(12.)).text_color(p.muted).w(px(90.)))
+                .child(Label::new(label).text_size(px(TEXT_AUX)).text_color(p.muted).w(px(90.)))
                 .child(div().flex_1().min_w(px(0.)).child(control))
                 .into_any_element()
         };
@@ -740,7 +745,7 @@ impl App {
             .border_color(p.border)
             .child(
                 Label::new(sku_text)
-                    .text_size(px(12.))
+                    .text_size(px(TEXT_AUX))
                     .text_color(if is_new { p.muted } else { p.text }),
             )
             .into_any_element();
@@ -753,7 +758,7 @@ impl App {
             .child(div().flex_1().min_w(px(0.)).child(self.input_el("part_barcode")))
             .child(
                 Button::new("part-barcode-gen")
-                    .ghost()
+                    .secondary()
                     .label("生成")
                     .on_click(cx.listener(|this, _, window, cx| {
                         let code = generate_barcode();
@@ -796,7 +801,7 @@ impl App {
             .child(div().flex_1().min_w(px(0.)).child(self.input_el("part_compat")))
             .child(
                 Button::new("part-compat-search")
-                    .ghost()
+                    .secondary()
                     .label("查找")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.inventory.part_cat_open = false;
@@ -838,7 +843,7 @@ impl App {
             .gap(px(8.))
             .child(
                 Button::new("part-cancel")
-                    .ghost()
+                    .secondary()
                     .label("取消")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.inventory.show_part = false;
@@ -912,10 +917,11 @@ impl App {
                     div()
                         .absolute()
                         .inset(px(0.))
+                        .occlude()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .bg(rgb(0x0f172a).alpha(0.35))
+                        .bg(p.overlay_soft)
                         .child(picker),
                 )
                 .into_any_element()
@@ -933,18 +939,27 @@ impl App {
         self.ensure_input("model_pick_kw", "搜索品牌或型号", "", false, window, cx);
         let kw = self.text("model_pick_kw", cx).trim().to_lowercase();
         let current_items = split_compat(&self.text("part_compat", cx));
-        let models: Vec<Model> = self
-            .data.models
-            .iter()
-            .filter(|m| {
-                kw.is_empty() || format!("{} {}", m.brand, m.name).to_lowercase().contains(&kw)
-            })
-            .cloned()
-            .collect();
+        // 适配型号可选项有 2000+ 条：空关键词时只渲染前 200 条，
+        // 其余通过关键词检索，避免每次按键都重建数千个列表行。
+        const MODEL_PICKER_LIMIT: usize = 200;
+        let total_models = self.data.models.len();
+        let mut matched_total = 0usize;
+        let mut models: Vec<(String, String)> = Vec::with_capacity(MODEL_PICKER_LIMIT);
+        for m in &self.data.models {
+            if !kw.is_empty()
+                && !format!("{} {}", m.brand, m.name).to_lowercase().contains(&kw)
+            {
+                continue;
+            }
+            matched_total += 1;
+            if models.len() < MODEL_PICKER_LIMIT {
+                models.push((format!("{} {}", m.brand, m.name), m.brand.clone()));
+            }
+        }
+        let shown_count = models.len();
         let empty = models.is_empty();
         let mut list = v_flex().w_full().gap(px(2.));
-        for m in models {
-            let display = format!("{} {}", m.brand, m.name);
+        for (display, brand) in models {
             let selected = current_items.iter().any(|x| x == &display);
             let disp_click = display.clone();
             list = list.child(
@@ -969,24 +984,24 @@ impl App {
                     .child(
                         div().w(px(14.)).child(
                             Label::new(if selected { "✓" } else { "○" })
-                                .text_size(px(12.))
+                                .text_size(px(TEXT_AUX))
                                 .text_color(if selected { p.primary } else { p.muted }),
                         ),
                     )
                     .child(
                         Label::new(display)
-                            .text_size(px(12.))
+                            .text_size(px(TEXT_AUX))
                             .text_color(if selected { p.primary } else { p.text }),
                     )
                     .child(div().flex_1())
-                    .child(Label::new(m.brand.clone()).text_size(px(11.)).text_color(p.muted)),
+                    .child(Label::new(brand).text_size(px(TEXT_MICRO)).text_color(p.muted)),
             );
         }
         if empty {
             list = list.child(
                 div().px(px(10.)).py(px(14.)).child(
                     Label::new("暂无匹配机型，可直接在适配型号输入框手动填写")
-                        .text_size(px(12.))
+                        .text_size(px(TEXT_AUX))
                         .text_color(p.muted),
                 ),
             );
@@ -999,13 +1014,13 @@ impl App {
                     .gap(px(4.))
                     .child(
                         Label::new("选择适配型号")
-                            .text_size(px(18.))
+                            .text_size(px(TEXT_MODAL_TITLE))
                             .font_weight(FontWeight::BOLD)
                             .text_color(p.text),
                     )
                     .child(
                         Label::new("搜索并点击机型即可勾选，再次点击取消")
-                            .text_size(px(12.))
+                            .text_size(px(TEXT_AUX))
                             .text_color(p.muted),
                     ),
             )
@@ -1025,7 +1040,7 @@ impl App {
             .gap(px(8.))
             .child(
                 Label::new(format!("已选 {} 项", current_items.len()))
-                    .text_size(px(12.))
+                    .text_size(px(TEXT_AUX))
                     .text_color(p.muted),
             )
             .child(div().flex_1())
@@ -1047,19 +1062,24 @@ impl App {
                         cx.notify();
                     })),
             );
-        v_flex()
-            .w_full()
-            .max_w(px(520.))
-            .max_h(px(600.))
-            .rounded(px(18.))
-            .bg(p.surface)
-            .border_1()
-            .border_color(p.border)
-            .shadow_lg()
-            .p(px(22.))
-            .gap(px(14.))
+        dialog_card(&p, 520., 600.)
             .child(header)
             .child(div().w_full().child(self.input_el("model_pick_kw")))
+            .child(
+                Label::new(format!(
+                    "共 {} 个机型，匹配 {} 个，当前显示 {} 个{}",
+                    total_models,
+                    matched_total,
+                    shown_count,
+                    if matched_total > shown_count {
+                        "；请输入关键词缩小范围"
+                    } else {
+                        ""
+                    }
+                ))
+                .text_size(px(TEXT_MICRO))
+                .text_color(p.muted),
+            )
             .child(
                 div()
                     .w_full()

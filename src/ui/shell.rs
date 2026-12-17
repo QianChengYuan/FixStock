@@ -1,6 +1,7 @@
 use crate::db::db_path;
 use crate::task::Task;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::Icon;
 use gpui_kit::component::input::InputEvent;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::label::Label;
@@ -118,7 +119,7 @@ impl App {
                     .h(px(330.))
                     .rounded(px(28.))
                     .border_2()
-                    .border_color(rgb(0xffffff).alpha(0.10)),
+                    .border_color(p.on_ink(0.10)),
             )
             .child(
                 div()
@@ -129,7 +130,7 @@ impl App {
                     .h(px(58.))
                     .rounded(px(14.))
                     .border_2()
-                    .border_color(rgb(0xffffff).alpha(0.10)),
+                    .border_color(p.on_ink(0.10)),
             )
             .child(
                 v_flex()
@@ -153,25 +154,25 @@ impl App {
                                 Label::new("FS")
                                     .text_size(px(24.))
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(0xffffff)),
+                                    .text_color(p.on_ink(1.0)),
                             ),
                     )
                     .child(
                         Label::new("FixStock")
                             .text_size(px(42.))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0xffffff)),
+                            .text_color(p.on_ink(1.0)),
                     )
                     .child(
                         Label::new("手机维修 · 进销存一体化")
                             .text_size(px(24.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xffffff).alpha(0.88)),
+                            .text_color(p.on_ink(0.88)),
                     )
                     .child(
                         Label::new("工单、配件、客户、营收，一屏掌控")
                             .text_size(px(14.))
-                            .text_color(rgb(0xffffff).alpha(0.62)),
+                            .text_color(p.on_ink(0.62)),
                     )
                     .child(
                         div()
@@ -191,8 +192,8 @@ impl App {
                     .justify_center()
                     .child(
                         Label::new("FixStock · 智慧门店管理系统")
-                            .text_size(px(12.))
-                            .text_color(rgb(0xffffff).alpha(0.5)),
+                            .text_size(px(TEXT_AUX))
+                            .text_color(p.on_ink(0.5)),
                     ),
             );
 
@@ -204,7 +205,7 @@ impl App {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     let name = this.session.last_user.clone().unwrap_or_default();
                     this.set_text("user", &name, window, cx);
-                    this.toast.message = None;
+                    this.toast.clear();
                     if let Some(pass) = this.session.remembered_password.clone() {
                         this.set_text("pass", &pass, window, cx);
                         this.submit_login(window, cx);
@@ -240,7 +241,7 @@ impl App {
                     )
                     .child(
                         Label::new("登录 FixStock 工作台")
-                            .text_size(px(13.))
+                            .text_size(px(TEXT_BODY))
                             .text_color(p.muted),
                     ),
             );
@@ -265,7 +266,7 @@ impl App {
                             .link()
                             .label("忘记密码？")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.toast.message = Some("请联系管理员重置密码".into());
+                                this.toast.info("请联系管理员重置密码");
                                 cx.notify();
                             })),
                     ),
@@ -285,7 +286,7 @@ impl App {
             .items_center()
             .gap(px(10.))
             .child(div().w_full().h(px(1.)).bg(p.border))
-            .child(Label::new("其他登录方式").text_size(px(12.)).text_color(p.muted))
+            .child(Label::new("其他登录方式").text_size(px(TEXT_AUX)).text_color(p.muted))
             .child(
                 h_flex()
                     .gap(px(10.))
@@ -294,7 +295,7 @@ impl App {
                             .ghost()
                             .label("验证码登录")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.toast.message = Some("验证码登录暂未开放，请使用账号密码".into());
+            this.toast.warning("验证码登录暂未开放，请使用账号密码");
                                 cx.notify();
                             })),
                     )
@@ -303,14 +304,14 @@ impl App {
                             .ghost()
                             .label("企业微信")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.toast.message = Some("企业微信登录暂未开放，请使用账号密码".into());
+            this.toast.warning("企业微信登录暂未开放，请使用账号密码");
                                 cx.notify();
                             })),
                     ),
             )
             .child(
                 Label::new("还没有账号？申请试用")
-                    .text_size(px(12.))
+                    .text_size(px(TEXT_AUX))
                     .text_color(p.primary),
             );
 
@@ -339,12 +340,12 @@ impl App {
         let username = self.text("user", cx).trim().to_string();
         let password = self.text("pass", cx);
         if username.is_empty() {
-            self.toast.message = Some("请输入账号".into());
+            self.toast.error("请输入账号");
             cx.notify();
             return;
         }
         if password.is_empty() {
-            self.toast.message = Some("请输入密码".into());
+            self.toast.error("请输入密码");
             if let Some(state) = self.inputs.get("pass").cloned() {
                 state.update(cx, |s, cx| s.focus(window, cx));
             }
@@ -383,7 +384,7 @@ impl App {
             .gap(px(10.))
             .child(
                 Label::new(title)
-                    .text_size(px(13.))
+                    .text_size(px(TEXT_BODY))
                     .text_color(p.muted)
                     .w(px(52.)),
             )
@@ -402,7 +403,7 @@ impl App {
             .gap(px(10.))
             .child(
                 Label::new("密码")
-                    .text_size(px(13.))
+                    .text_size(px(TEXT_BODY))
                     .text_color(p.muted)
                     .w(px(52.)),
             )
@@ -447,11 +448,11 @@ impl App {
                     .justify_center()
                     .child(
                         Label::new(if checked { "✓" } else { "" })
-                            .text_size(px(11.))
-                            .text_color(rgb(0xffffff)),
+                            .text_size(px(TEXT_MICRO))
+                            .text_color(p.on_ink(1.0)),
                     ),
             )
-            .child(Label::new(label).text_size(px(13.)).text_color(p.muted))
+            .child(Label::new(label).text_size(px(TEXT_BODY)).text_color(p.muted))
     }
     // -- shell --------------------------------------------------------------
 
@@ -474,7 +475,7 @@ impl App {
                             .min_h(px(0.))
                             .overflow_scrollbar()
                             .bg(p.bg)
-                            .p(px(24.))
+                            .p(px(SPACE_6))
                             .child(self.page_view(window, cx)),
                     )
                     .child(self.status_bar()),
@@ -511,6 +512,7 @@ impl App {
                         }
                         if pg == Page::Dictionary {
                             this.dictionary.dict_section = None;
+                            this.dictionary.dict_all = false;
                         }
                         cx.notify();
                     }))
@@ -518,28 +520,27 @@ impl App {
                         h_flex()
                             .items_center()
                             .gap(px(12.))
-                            .child(
-                                Label::new(pg.glyph())
-                                    .text_size(px(16.))
+                            .child(h_flex().w(px(20.)).items_center().justify_center().child(
+                                Icon::new(pg.icon())
+                                    .size(px(18.))
                                     .text_color(if active {
-                                        rgb(0xffffff)
+                                        p.on_ink(1.0)
                                     } else {
-                                        rgb(0xffffff).alpha(0.62)
-                                    })
-                                    .w(px(20.)),
-                            )
+                                        p.on_ink(0.62)
+                                    }),
+                            ))
                             .child(
                                 Label::new(pg.label())
-                                    .text_size(px(13.))
+                                    .text_size(px(TEXT_BODY))
                                     .font_weight(if active {
                                         FontWeight::SEMIBOLD
                                     } else {
                                         FontWeight::NORMAL
                                     })
                                     .text_color(if active {
-                                        rgb(0xffffff)
+                                        p.on_ink(1.0)
                                     } else {
-                                        rgb(0xffffff).alpha(0.72)
+                                        p.on_ink(0.72)
                                     }),
                             ),
                     ),
@@ -573,19 +574,19 @@ impl App {
                             .justify_center()
                             .child(
                                 Label::new("FS")
-                                    .text_size(px(13.))
+                                    .text_size(px(TEXT_BODY))
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(0xffffff)),
+                                    .text_color(p.on_ink(1.0)),
                             ),
                     )
                     .child(
                         Label::new("FixStock")
                             .text_size(px(17.))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0xffffff)),
+                            .text_color(p.on_ink(1.0)),
                     ),
             )
-            .child(div().h(px(1.)).bg(rgb(0xffffff).alpha(0.12)))
+            .child(div().h(px(1.)).bg(p.on_ink(0.12)))
             .child(div().h(px(8.)))
             .child(
                 div()
@@ -604,12 +605,12 @@ impl App {
                     .gap(px(4.))
                     .px(px(12.))
                     .py(px(12.))
-                    .child(div().h(px(1.)).bg(rgb(0xffffff).alpha(0.12)).mb(px(6.)))
-                    .child(Label::new("本地数据").text_size(px(11.)).text_color(rgb(0xffffff).alpha(0.5)))
+                    .child(div().h(px(1.)).bg(p.on_ink(0.12)).mb(px(6.)))
+                    .child(Label::new("本地数据").text_size(px(TEXT_MICRO)).text_color(p.on_ink(0.5)))
                     .child(
                         Label::new(db_path().display().to_string())
-                            .text_size(px(10.))
-                            .text_color(rgb(0xffffff).alpha(0.35))
+                            .text_size(px(TEXT_MICRO))
+                            .text_color(p.on_ink(0.35))
                             .w_full()
                             .truncate(),
                     ),
@@ -634,8 +635,8 @@ impl App {
                     .flex_shrink_0()
                     .items_center()
                     .gap(px(8.))
-                    .child(Label::new("FixStock").text_size(px(13.)).text_color(p.muted))
-                    .child(Label::new("/").text_size(px(13.)).text_color(p.muted))
+                    .child(Label::new("FixStock").text_size(px(TEXT_BODY)).text_color(p.muted))
+                    .child(Label::new("/").text_size(px(TEXT_BODY)).text_color(p.muted))
                     .child(
                         Label::new(self.page.label())
                             .text_size(px(14.))
@@ -657,11 +658,61 @@ impl App {
                     .label("搜索")
                     .on_click(cx.listener(|this, _, window, cx| {
                         let kw = this.text("search", cx);
-                        if !kw.trim().is_empty() {
-                            this.set_text("repair_kw", &kw, window, cx);
-                            this.set_text("part_kw", &kw, window, cx);
-                            this.page = Page::Repairs;
-                            this.refresh();
+                        let needle = kw.trim().to_lowercase();
+                        if !needle.is_empty() {
+                            let hit = |value: &str| value.to_lowercase().contains(&needle);
+                            let exact_repair = this.data.repairs.iter().any(|r| {
+                                r.order_no.eq_ignore_ascii_case(&needle)
+                                    || r.imei.eq_ignore_ascii_case(&needle)
+                            });
+                            let exact_part = this.data.parts.iter().any(|p| {
+                                p.sku.eq_ignore_ascii_case(&needle)
+                                    || p.barcode.eq_ignore_ascii_case(&needle)
+                            });
+                            let repair_hit = exact_repair
+                                || this.data.repairs.iter().any(|r| {
+                                    hit(&r.order_no)
+                                        || hit(&r.device)
+                                        || hit(&r.imei)
+                                        || hit(&r.fault_desc)
+                                        || hit(&r.customer_name)
+                                });
+                            let part_hit = exact_part
+                                || this.data.parts.iter().any(|p| {
+                                    hit(&p.name)
+                                        || hit(&p.sku)
+                                        || hit(&p.barcode)
+                                        || hit(&p.compat)
+                                        || hit(&p.brand)
+                                });
+                            let target = if exact_repair {
+                                Some(Page::Repairs)
+                            } else if exact_part {
+                                Some(Page::Inventory)
+                            } else if repair_hit {
+                                Some(Page::Repairs)
+                            } else if part_hit {
+                                Some(Page::Inventory)
+                            } else {
+                                None
+                            };
+                            match target {
+                                Some(Page::Inventory) => {
+                                    this.set_text("part_kw", &kw, window, cx);
+                                    this.inventory.inventory_tab = 0;
+                                    this.page = Page::Inventory;
+                                    this.refresh();
+                                }
+                                Some(_) => {
+                                    this.set_text("repair_kw", &kw, window, cx);
+                                    this.repair.repair_tab = 0;
+                                    this.repair.repair_engineer.clear();
+                                    this.repair.repair_date = 0;
+                                    this.page = Page::Repairs;
+                                    this.refresh();
+                                }
+                                None => this.toast.warning("未找到匹配的工单或配件"),
+                            }
                         }
                         cx.notify();
                     })),
@@ -682,6 +733,12 @@ impl App {
                     .label(if self.dark { "浅色" } else { "深色" })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.dark = !this.dark;
+                        let mode = if this.dark {
+                            gpui_kit::component::theme::ThemeMode::Dark
+                        } else {
+                            gpui_kit::component::theme::ThemeMode::Light
+                        };
+                        gpui_kit::component::theme::Theme::change(mode, None, cx);
                         cx.notify();
                     })),
             )
@@ -717,11 +774,11 @@ impl App {
                             .justify_center()
                             .child(
                                 Label::new(initial)
-                                    .text_size(px(12.))
-                                    .text_color(rgb(0xffffff)),
+                                    .text_size(px(TEXT_AUX))
+                                    .text_color(p.on_ink(1.0)),
                             ),
                     )
-                    .child(Label::new(user).text_size(px(13.)).text_color(p.text)),
+                    .child(Label::new(user).text_size(px(TEXT_BODY)).text_color(p.text)),
             )
     }
 
@@ -744,13 +801,13 @@ impl App {
                     self.data.parts.len(),
                     self.data.dashboard.low_stock_count
                 ))
-                .text_size(px(11.))
+                .text_size(px(TEXT_MICRO))
                 .text_color(p.muted),
             )
             .child(div().flex_1())
             .child(
                 Label::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                    .text_size(px(11.))
+                    .text_size(px(TEXT_MICRO))
                     .text_color(p.muted),
             )
     }
@@ -774,8 +831,7 @@ impl App {
             if let Some(this) = this.upgrade() {
                 let _ = this.update(cx, |this, cx| {
                     if this.toast.seq == seq && this.toast.message.is_some() {
-                        this.toast.message = None;
-                        this.toast.shown = None;
+                        this.toast.clear();
                         cx.notify();
                     }
                 });
@@ -788,21 +844,30 @@ impl App {
         let Some(toast) = self.toast.message.clone() else {
             return div().into_any_element();
         };
+        use gpui_kit::assets::IconName;
+        let (tone, icon) = match self.toast.kind {
+            ToastKind::Success => (p.tone(Tone::Success), IconName::CircleCheck),
+            ToastKind::Warning => (p.tone(Tone::Warning), IconName::TriangleAlert),
+            ToastKind::Error => (p.tone(Tone::Danger), IconName::CircleX),
+            ToastKind::Info => (p.tone(Tone::Info), IconName::Info),
+        };
         h_flex()
             .w_full()
             .items_center()
-            .gap(px(8.))
-            .rounded(px(9.))
-            .bg(p.danger.opacity(0.08))
+            .gap(px(SPACE_2))
+            .rounded(px(RADIUS_CONTROL))
+            .border_1()
+            .border_color(tone.opacity(0.28))
+            .bg(tone.opacity(0.10))
             .p(px(10.))
-            .child(Label::new("●").text_size(px(9.)).text_color(p.primary))
-            .child(div().flex_1().child(Label::new(toast).text_size(px(12.)).text_color(p.text)))
+            .child(Icon::new(icon).size(px(16.)).text_color(tone))
+            .child(div().flex_1().min_w(px(0.)).child(Label::new(toast).text_size(px(TEXT_AUX)).text_color(p.text)))
             .child(
                 Button::new("toast-close")
                     .ghost()
                     .label("知道了")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.toast.message = None;
+                        this.toast.clear();
                         cx.notify();
                     })),
             )

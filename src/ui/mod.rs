@@ -44,7 +44,7 @@ impl Page {
             Self::Repairs => "维修工单",
             Self::Inventory => "配件库存",
             Self::Purchase => "采购进货",
-            Self::Sale => "销售管理",
+            Self::Sale => "销售开单",
             Self::Customers => "客户管理",
             Self::Suppliers => "供应商管理",
             Self::Finance => "收支管理",
@@ -54,20 +54,22 @@ impl Page {
             Self::Settings => "设置",
         }
     }
-    fn glyph(self) -> &'static str {
+    /// 侧栏导航统一使用 Lucide 细线图标，不再用字体字符代替图标。
+    fn icon(self) -> gpui_kit::assets::IconName {
+        use gpui_kit::assets::IconName;
         match self {
-            Self::Dashboard => "⌂",
-            Self::Repairs => "▤",
-            Self::Inventory => "◇",
-            Self::Purchase => "□",
-            Self::Sale => "▣",
-            Self::Customers => "◉",
-            Self::Suppliers => "⬡",
-            Self::Finance => "¥",
-            Self::Recycle => "◎",
-            Self::Reports => "▧",
-            Self::Dictionary => "▦",
-            Self::Settings => "⚙",
+            Self::Dashboard => IconName::LayoutDashboard,
+            Self::Repairs => IconName::Wrench,
+            Self::Inventory => IconName::Package,
+            Self::Purchase => IconName::ShoppingCart,
+            Self::Sale => IconName::ReceiptText,
+            Self::Customers => IconName::UsersRound,
+            Self::Suppliers => IconName::Truck,
+            Self::Finance => IconName::Wallet,
+            Self::Recycle => IconName::Recycle,
+            Self::Reports => IconName::ChartColumn,
+            Self::Dictionary => IconName::BookOpen,
+            Self::Settings => IconName::Settings,
         }
     }
     const ALL: [Page; 12] = [
@@ -86,6 +88,17 @@ impl Page {
     ];
 }
 
+/// 业务状态的语义色调。页面、胶囊、Toast、看板、图表只消费这里的语义，
+/// 不再各自决定「完成应该是什么颜色」。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Tone {
+    Neutral,
+    Info,
+    Success,
+    Warning,
+    Danger,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Palette {
     ink: Hsla,
@@ -100,6 +113,14 @@ pub(crate) struct Palette {
     text: Hsla,
     muted: Hsla,
     soft: Hsla,
+    /// 浅主色底（soft）上的强调文字，深色主题下改用浅蓝保证对比度
+    soft_text: Hsla,
+    /// 主色/深色底上的文字与图标颜色（两种主题下均为白）
+    on_accent: Hsla,
+    /// 全屏遮罩
+    overlay: Hsla,
+    /// 弹窗内部的次级遮罩
+    overlay_soft: Hsla,
 }
 
 fn color(hex: u32) -> Hsla {
@@ -122,6 +143,10 @@ impl Palette {
                 text: color(0xe2e8f0),
                 muted: color(0x94a3b8),
                 soft: color(0x1e3a8a),
+                soft_text: color(0xbfdbfe),
+                on_accent: color(0xffffff),
+                overlay: color(0x020617).alpha(0.6),
+                overlay_soft: color(0x020617).alpha(0.42),
             }
         } else {
             Self {
@@ -137,29 +162,64 @@ impl Palette {
                 text: color(0x0f172a),
                 muted: color(0x64748b),
                 soft: color(0xeff6ff),
+                soft_text: color(0x1d4ed8),
+                on_accent: color(0xffffff),
+                overlay: color(0x0f172a).alpha(0.5),
+                overlay_soft: color(0x0f172a).alpha(0.35),
             }
+        }
+    }
+
+    /// 状态语义到颜色的唯一入口。
+    pub(crate) fn tone(self, tone: Tone) -> Hsla {
+        match tone {
+            Tone::Neutral => self.muted,
+            Tone::Info => self.primary,
+            Tone::Success => self.success,
+            Tone::Warning => self.warning,
+            Tone::Danger => self.danger,
+        }
+    }
+
+    /// 侧栏等深墨底上的白色文字/分隔线；淡色由 alpha 控制。
+    pub(crate) fn on_ink(self, alpha: f32) -> Hsla {
+        color(0xffffff).alpha(alpha)
+    }
+
+    /// 维修工单状态 → 语义色调。
+    /// 规范：未开始/已取消为灰，进行中为蓝，待确认/预警为橙，完结为绿。
+    pub(crate) fn repair_tone(status: RepairStatus) -> Tone {
+        match status {
+            RepairStatus::Pending | RepairStatus::Cancelled => Tone::Neutral,
+            RepairStatus::Inspect | RepairStatus::Repairing | RepairStatus::Outsourced => Tone::Info,
+            RepairStatus::Quoted => Tone::Warning,
+            RepairStatus::Ready | RepairStatus::Done => Tone::Success,
+            RepairStatus::Unrepairable => Tone::Danger,
         }
     }
 
     fn status(self, status: RepairStatus) -> Hsla {
-        match status {
-            RepairStatus::Pending => self.muted,
-            RepairStatus::Inspect | RepairStatus::Repairing | RepairStatus::Outsourced => {
-                self.primary
-            }
-            RepairStatus::Quoted => self.warning,
-            RepairStatus::Ready | RepairStatus::Done => self.success,
-            RepairStatus::Unrepairable | RepairStatus::Cancelled => self.danger,
+        self.tone(Self::repair_tone(status))
+    }
+
+    /// 采购单 / 零售单等文本状态 → 语义色调。
+    pub(crate) fn text_tone_raw(text: &str) -> Tone {
+        match text {
+            "received" | "paid" | "done" | "ready" => Tone::Success,
+            "partial" | "credit" | "partial_return" | "quoted" => Tone::Warning,
+            "repairing" | "inspect" | "in_progress" => Tone::Info,
+            "void" | "cancelled" | "returned" | "draft" | "unpaid" => Tone::Neutral,
+            _ => Tone::Neutral,
         }
     }
 
     fn text_tone(self, text: &str) -> Hsla {
-        match text {
-            "received" | "paid" | "done" | "ready" => self.success,
-            "partial" | "credit" | "quoted" | "repairing" | "inspect" => self.warning,
-            "void" | "cancelled" | "returned" | "partial_return" => self.danger,
-            _ => self.muted,
-        }
+        self.tone(Self::text_tone_raw(text))
+    }
+
+    /// 图表分类色序：固定顺序，不在业务页面里自行拼颜色。
+    pub(crate) fn chart_series(self) -> [Hsla; 6] {
+        [self.primary, self.cyan, self.success, self.warning, self.muted, self.danger]
     }
 }
 
@@ -227,7 +287,7 @@ impl App {
             Ok(data) => match data {
                 ResultData::LoggedIn(auth) => {
                     self.session.auth = Some(auth);
-                    self.toast.message = None;
+                    self.toast.clear();
                     self.refresh();
                 }
                 ResultData::Models(v) => self.data.models = v,
@@ -262,13 +322,13 @@ impl App {
                 ResultData::Dictionaries(v) => self.dictionary.dicts = v,
                 ResultData::Expenses(v) => self.data.expenses = v,
                 ResultData::Recycles(v) => self.data.recycles = v,
-                ResultData::Text(s) => self.toast.message = Some(format!("已完成: {s}")),
+                ResultData::Text(s) => self.toast.success(format!("已完成: {s}")),
                 ResultData::Unit => {
-                    self.toast.message = Some("操作成功".into());
+                    self.toast.success("操作成功");
                     self.refresh();
                 }
             },
-            Err(e) => self.toast.message = Some(e),
+            Err(e) => self.toast.error(e),
         }
     }
 
@@ -373,6 +433,20 @@ impl App {
         }
     }
 
+    pub(crate) fn set_input_placeholder(
+        &self,
+        key: &str,
+        placeholder: &str,
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+    ) {
+        if let Some(state) = self.inputs.get(key) {
+            state.update(cx, |s, cx| {
+                s.set_placeholder(placeholder.to_string(), window, cx);
+            });
+        }
+    }
+
     // -- derived data -------------------------------------------------------
 
     /// 近 N 天真实零售营收序列（元），用于趋势图
@@ -440,7 +514,7 @@ impl Render for App {
             .w_full()
             .h_full()
             .bg(p.bg)
-            .text_size(px(13.))
+            .text_size(px(TEXT_BODY))
             .text_color(p.text)
             .child(content)
             .child(overlay)

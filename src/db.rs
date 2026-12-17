@@ -55,6 +55,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (4, include_str!("../migrations/004_design_extend.sql")),
     (5, include_str!("../migrations/005_design_seed.sql")),
     (6, include_str!("../migrations/006_part_sequence.sql")),
+    (7, include_str!("../migrations/007_base_materials.sql")),
+    (8, include_str!("../migrations/008_full_models.sql")),
+    (9, include_str!("../migrations/009_repair_projects_full.sql")),
+    (10, include_str!("../migrations/010_repair_model_brands.sql")),
 ];
 
 fn run_migrations(pool: &SqlitePool) -> Result<()> {

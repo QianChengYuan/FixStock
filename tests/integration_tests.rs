@@ -113,6 +113,15 @@ fn repair_and_inventory_flow() {
         ],
     )
     .unwrap();
+    let row = service::list_repairs(&pool, &auth, "", None)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == order)
+        .expect("repair should be listed");
+    assert_eq!(row.imei, "IMEI001");
+    assert_eq!(row.quoted_fee, 38000);
+    assert_eq!(row.final_fee, 0);
+    assert_eq!(row.display_fee(), 38000);
     service::confirm_quote(&pool, &auth, &order).unwrap();
     service::consume_parts(
         &pool,
@@ -127,6 +136,12 @@ fn repair_and_inventory_flow() {
     )
     .unwrap();
     service::finish_repair(&pool, &auth, &order, 38000).unwrap();
+    let row = service::list_repairs(&pool, &auth, "", None)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == order)
+        .expect("repair should be listed");
+    assert_eq!(row.display_fee(), 38000);
     service::pay_repair(&pool, &auth, &order, 38000, PaymentMethod::Wechat).unwrap();
     service::pickup_repair(&pool, &auth, &order).unwrap();
 
@@ -560,7 +575,24 @@ fn purchase_validation_receive_return_cancel() {
         }],
     )
     .unwrap();
+    let row = service::list_purchases(&pool, &auth)
+        .unwrap()
+        .into_iter()
+        .find(|x| x.id == po)
+        .unwrap();
+    assert_eq!(row.status, "draft");
+    assert_eq!(row.total, 0);
+    assert_eq!(row.expected_total, 5000);
+    assert_eq!(row.total_qty, 5);
+    assert_eq!(row.item_summary, "测试配件 PO-001 ×5");
+    assert_eq!(row.display_total(), 5000);
     service::cancel_purchase(&pool, &auth, &po).unwrap();
+    let row = service::list_purchases(&pool, &auth)
+        .unwrap()
+        .into_iter()
+        .find(|x| x.id == po)
+        .unwrap();
+    assert_eq!(row.display_total(), 0);
     assert!(service::receive_purchase(
         &pool,
         &auth,
@@ -584,6 +616,15 @@ fn purchase_validation_receive_return_cancel() {
         }],
     )
     .unwrap();
+    let row = service::list_purchases(&pool, &auth)
+        .unwrap()
+        .into_iter()
+        .find(|x| x.id == po2)
+        .unwrap();
+    assert_eq!(row.status, "draft");
+    assert_eq!(row.expected_total, 5000);
+    assert_eq!(row.total_qty, 5);
+    assert_eq!(row.display_total(), 5000);
     service::receive_purchase(
         &pool,
         &auth,
@@ -598,6 +639,15 @@ fn purchase_validation_receive_return_cancel() {
     let d = service::purchase_detail(&pool, &auth, &po2).unwrap();
     assert_eq!(d.status, "partial");
     assert_eq!(d.items[0].received_qty, 2);
+    let row = service::list_purchases(&pool, &auth)
+        .unwrap()
+        .into_iter()
+        .find(|x| x.id == po2)
+        .unwrap();
+    assert_eq!(row.status, "partial");
+    assert_eq!(row.total, 2000);
+    assert_eq!(row.total_qty, 5);
+    assert_eq!(row.display_total(), 2000);
     assert!(service::receive_purchase(
         &pool,
         &auth,
@@ -623,6 +673,12 @@ fn purchase_validation_receive_return_cancel() {
     let d = service::purchase_detail(&pool, &auth, &po2).unwrap();
     assert_eq!(d.status, "received");
     assert_eq!(d.total, 5000);
+    let row = service::list_purchases(&pool, &auth)
+        .unwrap()
+        .into_iter()
+        .find(|x| x.id == po2)
+        .unwrap();
+    assert_eq!(row.display_total(), 5000);
     assert!(service::cancel_purchase(&pool, &auth, &po2).is_err());
 
     service::return_purchase(
@@ -1104,6 +1160,138 @@ fn design_doc_schema_and_seed_data() {
 }
 
 #[test]
+fn base_materials_imported() {
+    let (pool, path) = test_pool();
+    let conn = pool.get().unwrap();
+    let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+
+    assert_eq!(count("SELECT COUNT(*) FROM models WHERE id LIKE 'm_base_%'"), 100);
+    assert_eq!(
+        count("SELECT COUNT(*) FROM product_models WHERE id LIKE 'pm_m_base_%'"),
+        100
+    );
+    assert!(
+        count("SELECT COUNT(*) FROM models WHERE id LIKE 'm_full_%'") >= 2050,
+        "完整机型未导入"
+    );
+    assert!(
+        count("SELECT COUNT(*) FROM product_models WHERE id LIKE 'pm_m_full_%'") >= 2050,
+        "完整机型手机型号字典未导入"
+    );
+    let first_full: String = conn
+        .query_row(
+            "SELECT name FROM models WHERE id='m_full_0001'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(first_full, "Mate 90");
+    assert_eq!(
+        count("SELECT COUNT(*) FROM repair_project_categories WHERE id LIKE 'rpc_base_%'"),
+        19
+    );
+    assert_eq!(
+        count("SELECT COUNT(*) FROM repair_projects WHERE id LIKE 'rpr_base_%'"),
+        33
+    );
+    assert_eq!(
+        count("SELECT COUNT(*) FROM repair_projects WHERE id LIKE 'rpr_full_%'"),
+        69,
+        "维修项目补充清单未完整导入"
+    );
+    assert_eq!(
+        count("SELECT COUNT(*) FROM repair_projects"),
+        113
+    );
+    assert_eq!(
+        count("SELECT COUNT(*) FROM repair_project_categories"),
+        26
+    );
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM (SELECT project_name FROM repair_projects \
+             GROUP BY project_name HAVING COUNT(*) > 1)"
+        ),
+        0,
+        "维修项目存在重名"
+    );
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM repair_projects \
+             WHERE category_id IS NULL OR category_id NOT IN (SELECT id FROM repair_project_categories)"
+        ),
+        0,
+        "维修项目存在未分类或无效分类"
+    );
+    let plan_open: String = conn
+        .query_row(
+            "SELECT repair_plan FROM repair_projects WHERE id='rpr_base_01'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(plan_open, "检测");
+    let unlock: (String, i64) = conn
+        .query_row(
+            "SELECT repair_plan, labor_cost FROM repair_projects WHERE id='rpr_base_30'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(unlock, ("刷机".to_string(), 1000));
+    let full_sample: (String, String, i64, String) = conn
+        .query_row(
+            "SELECT c.category_name, r.repair_plan, r.labor_cost, r.project_name \
+             FROM repair_projects r JOIN repair_project_categories c ON c.id=r.category_id \
+             WHERE r.id='rpr_full_005'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        full_sample,
+        ("有锁".to_string(), "刷机".to_string(), 5000, "华为账户锁".to_string())
+    );
+    // 迁移脚本必须可重复执行，不产生重复项目或重复分类。
+    conn.execute_batch(include_str!("../migrations/009_repair_projects_full.sql"))
+        .unwrap();
+    assert_eq!(count("SELECT COUNT(*) FROM repair_projects"), 113);
+    assert_eq!(count("SELECT COUNT(*) FROM repair_project_categories"), 26);
+    assert_eq!(
+        count("SELECT COUNT(*) FROM income_expense_items WHERE id LIKE 'iei_base_%'"),
+        9
+    );
+
+    let plan: String = conn
+        .query_row(
+            "SELECT repair_plan FROM repair_projects WHERE id='rpr_base_05'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(plan, "更换电池");
+    let clean_vivo: String = conn
+        .query_row(
+            "SELECT model_name FROM product_models WHERE id='pm_m_base_074'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(clean_vivo, "VIVO Y53s t2");
+    let income_type: String = conn
+        .query_row(
+            "SELECT item_type FROM income_expense_items WHERE item_name='贴膜'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(income_type, "income");
+
+    drop(conn);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn finance_recycle_customer_and_part_extensions() {
     let (pool, path) = test_pool();
     let auth = admin(&pool);
@@ -1176,27 +1364,34 @@ fn finance_recycle_customer_and_part_extensions() {
         .iter()
         .any(|(_, n)| n == "原装拆机"));
 
-    service::add_dictionary_item(&pool, &auth, 0, "合作客户", "").unwrap();
+    service::add_dictionary_item(&pool, &auth, 0, "合作客户", "", "").unwrap();
     assert!(service::list_dictionaries(&pool)
         .unwrap()
         .customer_categories
         .iter()
         .any(|(_, n)| n == "合作客户"));
-    assert!(service::add_dictionary_item(&pool, &auth, 0, "合作客户", "").is_err());
-    service::add_dictionary_item(&pool, &auth, 11, "自定义维修", "12.50").unwrap();
+    assert!(service::add_dictionary_item(&pool, &auth, 0, "合作客户", "", "").is_err());
+    let rp_cat = service::list_dictionaries(&pool).unwrap().repair_project_categories[0].0.clone();
+    service::add_dictionary_item(&pool, &auth, 11, "自定义维修", "12.50", &rp_cat).unwrap();
     let dicts = service::list_dictionaries(&pool).unwrap();
-    assert!(dicts
+    let custom_id = dicts
         .repair_projects
         .iter()
-        .any(|(_, n, cost)| n == "自定义维修" && *cost == 1250));
-    service::add_dictionary_item(&pool, &auth, 13, "测试收入项", "income").unwrap();
+        .find(|(_, n, cost)| n == "自定义维修" && *cost == 1250)
+        .map(|(id, _, _)| id.clone())
+        .unwrap();
+    assert!(dicts
+        .repair_project_meta
+        .iter()
+        .any(|(id, cat, _)| id == &custom_id && cat == &rp_cat));
+    service::add_dictionary_item(&pool, &auth, 13, "测试收入项", "income", "").unwrap();
     assert!(service::list_dictionaries(&pool)
         .unwrap()
         .income_expense_items
         .iter()
         .any(|(_, n, t)| n == "测试收入项" && t == "income"));
-    service::add_dictionary_item(&pool, &auth, 14, "测试模板", "内容 {name}").unwrap();
-    assert!(service::add_dictionary_item(&pool, &auth, 15, "日志", "").is_err());
+    service::add_dictionary_item(&pool, &auth, 14, "测试模板", "内容 {name}", "").unwrap();
+    assert!(service::add_dictionary_item(&pool, &auth, 15, "日志", "", "").is_err());
 
     let recycle_id = service::create_recycle_order(
         &pool,
@@ -1253,7 +1448,7 @@ fn dictionary_edit_and_delete() {
     let (pool, path) = test_pool();
     let auth = admin(&pool);
 
-    service::add_dictionary_item(&pool, &auth, 0, "待编辑类别", "").unwrap();
+    service::add_dictionary_item(&pool, &auth, 0, "待编辑类别", "", "").unwrap();
     let id = service::list_dictionaries(&pool)
         .unwrap()
         .customer_categories
@@ -1261,7 +1456,7 @@ fn dictionary_edit_and_delete() {
         .find(|(_, n)| n == "待编辑类别")
         .unwrap()
         .0;
-    service::update_dictionary_item(&pool, &auth, 0, &id, "已编辑类别", "").unwrap();
+    service::update_dictionary_item(&pool, &auth, 0, &id, "已编辑类别", "", "").unwrap();
     assert!(service::list_dictionaries(&pool)
         .unwrap()
         .customer_categories
@@ -1274,23 +1469,55 @@ fn dictionary_edit_and_delete() {
         .iter()
         .any(|(_, n)| n == "已编辑类别"));
 
-    service::add_dictionary_item(&pool, &auth, 11, "待编辑项目", "12.50").unwrap();
-    let id = service::list_dictionaries(&pool)
-        .unwrap()
+    service::add_dictionary_item(&pool, &auth, 10, "测试分类A", "", "").unwrap();
+    assert!(service::add_dictionary_item(&pool, &auth, 10, "测试分类A", "", "").is_err());
+    service::add_dictionary_item(&pool, &auth, 10, "测试分类B", "", "").unwrap();
+    let dicts = service::list_dictionaries(&pool).unwrap();
+    let cat_a = dicts
+        .repair_project_categories
+        .iter()
+        .find(|(_, n)| n == "测试分类A")
+        .map(|(id, _)| id.clone())
+        .unwrap();
+    let cat_b = dicts
+        .repair_project_categories
+        .iter()
+        .find(|(_, n)| n == "测试分类B")
+        .map(|(id, _)| id.clone())
+        .unwrap();
+    assert!(service::add_dictionary_item(&pool, &auth, 11, "无分类项目", "12.50", "").is_err());
+    assert!(service::add_dictionary_item(&pool, &auth, 11, "无效分类项目", "12.50", "no-such-cat").is_err());
+    service::add_dictionary_item(&pool, &auth, 11, "待编辑项目", "12.50", &cat_a).unwrap();
+    let dicts = service::list_dictionaries(&pool).unwrap();
+    let id = dicts
         .repair_projects
-        .into_iter()
+        .iter()
         .find(|(_, n, _)| n == "待编辑项目")
-        .unwrap()
-        .0;
-    service::update_dictionary_item(&pool, &auth, 11, &id, "已编辑项目", "20.00").unwrap();
-    assert!(service::list_dictionaries(&pool)
-        .unwrap()
+        .map(|(id, _, _)| id.clone())
+        .unwrap();
+    assert!(dicts
+        .repair_project_meta
+        .iter()
+        .any(|(pid, cat, _)| pid == &id && cat == &cat_a));
+    // 已有项目的分类不能被直接删除。
+    assert!(service::delete_dictionary_item(&pool, &auth, 10, &cat_a).is_err());
+    assert!(service::update_dictionary_item(&pool, &auth, 11, &id, "未选分类", "20.00", "").is_err());
+    assert!(service::update_dictionary_item(&pool, &auth, 11, &id, "分类不存在", "20.00", "no-such-cat").is_err());
+    service::update_dictionary_item(&pool, &auth, 11, &id, "已编辑项目", "20.00", &cat_b).unwrap();
+    let dicts = service::list_dictionaries(&pool).unwrap();
+    assert!(dicts
         .repair_projects
         .iter()
         .any(|(_, n, cost)| n == "已编辑项目" && *cost == 2000));
+    assert!(dicts
+        .repair_project_meta
+        .iter()
+        .any(|(pid, cat, _)| pid == &id && cat == &cat_b));
     service::delete_dictionary_item(&pool, &auth, 11, &id).unwrap();
+    service::delete_dictionary_item(&pool, &auth, 10, &cat_a).unwrap();
+    service::delete_dictionary_item(&pool, &auth, 10, &cat_b).unwrap();
 
-    service::add_dictionary_item(&pool, &auth, 13, "待编辑收支", "income").unwrap();
+    service::add_dictionary_item(&pool, &auth, 13, "待编辑收支", "income", "").unwrap();
     let id = service::list_dictionaries(&pool)
         .unwrap()
         .income_expense_items
@@ -1298,7 +1525,7 @@ fn dictionary_edit_and_delete() {
         .find(|(_, n, _)| n == "待编辑收支")
         .unwrap()
         .0;
-    service::update_dictionary_item(&pool, &auth, 13, &id, "已编辑收支", "expense").unwrap();
+    service::update_dictionary_item(&pool, &auth, 13, &id, "已编辑收支", "expense", "").unwrap();
     assert!(service::list_dictionaries(&pool)
         .unwrap()
         .income_expense_items
@@ -1306,7 +1533,7 @@ fn dictionary_edit_and_delete() {
         .any(|(_, n, t)| n == "已编辑收支" && t == "expense"));
     service::delete_dictionary_item(&pool, &auth, 13, &id).unwrap();
 
-    service::add_dictionary_item(&pool, &auth, 14, "待编辑模板", "模板内容 A").unwrap();
+    service::add_dictionary_item(&pool, &auth, 14, "待编辑模板", "模板内容 A", "").unwrap();
     let id = service::list_dictionaries(&pool)
         .unwrap()
         .notification_templates
@@ -1314,7 +1541,7 @@ fn dictionary_edit_and_delete() {
         .find(|(_, n, _)| n == "待编辑模板")
         .unwrap()
         .0;
-    service::update_dictionary_item(&pool, &auth, 14, &id, "已编辑模板", "模板内容 B").unwrap();
+    service::update_dictionary_item(&pool, &auth, 14, &id, "已编辑模板", "模板内容 B", "").unwrap();
     assert!(service::list_dictionaries(&pool)
         .unwrap()
         .notification_templates
@@ -1322,7 +1549,7 @@ fn dictionary_edit_and_delete() {
         .any(|(_, n, c)| n == "已编辑模板" && c == "模板内容 B"));
     service::delete_dictionary_item(&pool, &auth, 14, &id).unwrap();
 
-    service::add_dictionary_item(&pool, &auth, 0, "被引用类别", "").unwrap();
+    service::add_dictionary_item(&pool, &auth, 0, "被引用类别", "", "").unwrap();
     let id = service::list_dictionaries(&pool)
         .unwrap()
         .customer_categories
@@ -1343,7 +1570,189 @@ fn dictionary_edit_and_delete() {
     service::save_customer(&pool, &auth, &draft).unwrap();
     assert!(service::delete_dictionary_item(&pool, &auth, 0, &id).is_err());
     assert!(service::delete_dictionary_item(&pool, &auth, 15, "x").is_err());
-    assert!(service::update_dictionary_item(&pool, &auth, 15, "x", "y", "").is_err());
+    assert!(service::update_dictionary_item(&pool, &auth, 15, "x", "y", "", "").is_err());
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn repair_model_brand_required_and_synced() {
+    let (pool, path) = test_pool();
+    let auth = admin(&pool);
+
+    let dicts = service::list_dictionaries(&pool).unwrap();
+    assert!(!dicts.repair_model_brands.is_empty());
+    assert_eq!(
+        dicts.repair_model_brands.len(),
+        dicts.product_model_brands
+            .iter()
+            .map(|(_, brand)| brand.as_str())
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+    );
+
+    // 新建品牌（section 16）后，即使还没有机型，品牌字典中也必须可查。
+    service::add_dictionary_item(&pool, &auth, 16, "测试品牌A", "", "").unwrap();
+    assert!(service::add_dictionary_item(&pool, &auth, 16, "测试品牌A", "", "").is_err());
+    service::add_dictionary_item(&pool, &auth, 16, "测试品牌B", "", "").unwrap();
+    let dicts = service::list_dictionaries(&pool).unwrap();
+    let brand_a_id = dicts
+        .repair_model_brands
+        .iter()
+        .find(|(_, n)| n == "测试品牌A")
+        .map(|(id, _)| id.clone())
+        .unwrap();
+    let brand_b_id = dicts
+        .repair_model_brands
+        .iter()
+        .find(|(_, n)| n == "测试品牌B")
+        .map(|(id, _)| id.clone())
+        .unwrap();
+    assert!(brand_a_id.starts_with("rmb_"));
+
+    // 新增机型时品牌必填且必须存在，不允许再落到无品牌状态。
+    assert!(service::add_dictionary_item(&pool, &auth, 8, "无品牌机型", "", "").is_err());
+    assert!(service::add_dictionary_item(&pool, &auth, 8, "无效品牌机型", "", "no-such-brand").is_err());
+
+    // 未带品牌前缀时自动补全显示名，models.name 保持短名称。
+    service::add_dictionary_item(&pool, &auth, 8, "Mate X9", "", "测试品牌A").unwrap();
+    let dicts = service::list_dictionaries(&pool).unwrap();
+    let id = dicts
+        .product_models
+        .iter()
+        .find(|(_, n)| n == "测试品牌A Mate X9")
+        .map(|(id, _)| id.clone())
+        .unwrap();
+    assert!(dicts
+        .product_model_brands
+        .iter()
+        .any(|(pid, b)| pid == &id && b == "测试品牌A"));
+    let (model_id, brand, short_name): (String, String, String) = {
+        let conn = pool.get().unwrap();
+        conn.query_row(
+            "SELECT id,brand,name FROM models WHERE brand='测试品牌A' AND name='Mate X9'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(id, format!("pm_{}", model_id));
+    assert_eq!(brand, "测试品牌A");
+    assert_eq!(short_name, "Mate X9");
+    // 同品牌下裸名称与带品牌前缀的名称视为同一机型。
+    assert!(service::add_dictionary_item(&pool, &auth, 8, "Mate X9", "", "测试品牌A").is_err());
+    assert!(
+        service::add_dictionary_item(&pool, &auth, 8, "测试品牌A Mate X9", "", "测试品牌A")
+            .is_err()
+    );
+
+    // 用户输入已带品牌前缀时不会重复拼成「测试品牌A 测试品牌A ...」。
+    service::add_dictionary_item(&pool, &auth, 8, "测试品牌A Mate X10", "", "测试品牌A").unwrap();
+    let dicts = service::list_dictionaries(&pool).unwrap();
+    assert!(dicts
+        .product_models
+        .iter()
+        .any(|(_, n)| n == "测试品牌A Mate X10"));
+    let model_x10: String = {
+        let conn = pool.get().unwrap();
+        conn.query_row(
+            "SELECT id FROM models WHERE brand='测试品牌A' AND name='Mate X10'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert!(dicts
+        .product_models
+        .iter()
+        .any(|(id, n)| id == &format!("pm_{}", model_x10) && n == "测试品牌A Mate X10"));
+
+    // 编辑时品牌必填；修改品牌/名称后两张表同步。
+    assert!(service::update_dictionary_item(&pool, &auth, 8, &id, "Mate X8", "", "").is_err());
+    assert!(
+        service::update_dictionary_item(&pool, &auth, 8, &id, "Mate X8", "", "no-such-brand")
+            .is_err()
+    );
+    // 编辑表单回显的是带旧品牌前缀的完整显示名；换品牌后不能把旧前缀带过去。
+    service::update_dictionary_item(&pool, &auth, 8, &id, "测试品牌A Mate X9", "", "测试品牌B").unwrap();
+    let dicts = service::list_dictionaries(&pool).unwrap();
+    assert!(dicts
+        .product_models
+        .iter()
+        .any(|(pid, n)| pid == &id && n == "测试品牌B Mate X9"));
+    assert!(dicts
+        .product_model_brands
+        .iter()
+        .any(|(pid, b)| pid == &id && b == "测试品牌B"));
+    let (synced_brand, synced_name): (String, String) = {
+        let conn = pool.get().unwrap();
+        conn.query_row("SELECT brand,name FROM models WHERE id=?1", [&model_id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap()
+    };
+    assert_eq!(synced_brand, "测试品牌B");
+    assert_eq!(synced_name, "Mate X9");
+
+    // 品牌仍有锁定的机型时不可删除。
+    assert!(service::delete_dictionary_item(&pool, &auth, 16, &brand_b_id).is_err());
+    // 删除机型同时清理关联的 models 记录，随后空品牌可删除。
+    service::delete_dictionary_item(&pool, &auth, 8, &id).unwrap();
+    assert!(!service::list_dictionaries(&pool)
+        .unwrap()
+        .product_models
+        .iter()
+        .any(|(pid, _)| pid == &id));
+    {
+        let conn = pool.get().unwrap();
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM models WHERE id=?1", [&model_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
+    service::delete_dictionary_item(&pool, &auth, 16, &brand_b_id).unwrap();
+
+    // 兼容旧版本遗留的孤儿 product_models：编辑选品牌后自动补齐 models 关联。
+    {
+        let conn = pool.get().unwrap();
+        conn.execute(
+            "INSERT INTO product_models(id,model_name) VALUES('pm_legacy_orphan','孤儿机型')",
+            [],
+        )
+        .unwrap();
+    }
+    service::update_dictionary_item(&pool, &auth, 8, "pm_legacy_orphan", "孤儿机型Pro", "", "测试品牌A")
+        .unwrap();
+    let dicts = service::list_dictionaries(&pool).unwrap();
+    let migrated_id = dicts
+        .product_models
+        .iter()
+        .find(|(_, n)| n == "测试品牌A 孤儿机型Pro")
+        .map(|(pid, _)| pid.clone())
+        .unwrap();
+    assert!(dicts
+        .product_model_brands
+        .iter()
+        .any(|(pid, b)| pid == &migrated_id && b == "测试品牌A"));
+    {
+        let conn = pool.get().unwrap();
+        let (brand, name): (String, String) = conn
+            .query_row(
+                "SELECT brand,name FROM models WHERE 'pm_'||id=?1",
+                [&migrated_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(brand, "测试品牌A");
+        assert_eq!(name, "孤儿机型Pro");
+    }
+
+    // 清理测试品牌前先删除挂在品牌A下的机型。
+    assert!(service::delete_dictionary_item(&pool, &auth, 16, &brand_a_id).is_err());
+    service::delete_dictionary_item(&pool, &auth, 8, &migrated_id).unwrap();
+    service::delete_dictionary_item(&pool, &auth, 8, &format!("pm_{}", model_x10)).unwrap();
+    service::delete_dictionary_item(&pool, &auth, 16, &brand_a_id).unwrap();
+    let dicts = service::list_dictionaries(&pool).unwrap();
+    assert!(!dicts.repair_model_brands.iter().any(|(_, n)| n == "测试品牌A" || n == "测试品牌B"));
     let _ = std::fs::remove_file(path);
 }
 

@@ -24,11 +24,11 @@ cargo run
 
 - 设置页“软件更新”可检查最新 Release，下载 `FixStock.exe` 并校验 `.sha256` 后自动替换并重启。
 - 命令行诊断：`FixStock.exe --version`、`FixStock.exe --check-update`、`FixStock.exe --download-update <目录>`。
-- 发布新版本：修改 `Cargo.toml` 版本号并提交，打 tag（如 `v1.0.1`）并推送，GitHub Actions 会自动构建并发布 Release 附件 `FixStock.exe` 与 `FixStock.exe.sha256`。
+- 发布新版本：修改 `Cargo.toml` 版本号并提交，打 tag（如 `v1.1.0`）并推送，GitHub Actions 会自动构建并发布 Release 附件 `FixStock.exe` 与 `FixStock.exe.sha256`。
 
 ```bash
-git tag v1.0.1
-git push origin v1.0.1
+git tag v1.1.0
+git push origin v1.1.0
 ```
 
 界面基于 GPUI Kit 1.0（依赖自带配套的 GPUI 0.3 运行时），中文字体与输入法由系统平台渲染层处理。

@@ -90,7 +90,7 @@ impl App {
                 .child(
                     div().w(px(14.)).child(
                         Label::new(if already { "✓" } else { "＋" })
-                            .text_size(px(12.))
+                            .text_size(px(TEXT_AUX))
                             .text_color(if already { p.primary } else { p.muted }),
                     ),
                 )
@@ -101,20 +101,20 @@ impl App {
                         .gap(px(2.))
                         .child(
                             Label::new(part.name.clone())
-                                .text_size(px(12.))
+                                .text_size(px(TEXT_AUX))
                                 .text_color(if already { p.muted } else { p.text })
                                 .truncate(),
                         )
                         .child(
                             Label::new(sub_line)
-                                .text_size(px(10.))
+                                .text_size(px(TEXT_MICRO))
                                 .text_color(p.muted)
                                 .truncate(),
                         ),
                 )
                 .child(
                     Label::new(fmt_money(part.sale_price))
-                        .text_size(px(12.))
+                        .text_size(px(TEXT_AUX))
                         .text_color(p.text),
                 )
                 .child(pill(&p, tag, tone));
@@ -124,7 +124,7 @@ impl App {
             list = list.child(
                 div().px(px(10.)).py(px(14.)).child(
                     Label::new("暂无匹配配件，可先到「配件库存」新增配件档案")
-                        .text_size(px(12.))
+                        .text_size(px(TEXT_AUX))
                         .text_color(p.muted),
                 ),
             );
@@ -137,13 +137,13 @@ impl App {
                     .gap(px(4.))
                     .child(
                         Label::new("选择报价配件")
-                            .text_size(px(18.))
+                            .text_size(px(TEXT_MODAL_TITLE))
                             .font_weight(FontWeight::BOLD)
                             .text_color(p.text),
                     )
                     .child(
                         Label::new("搜索并点击配件加入报价；已有项目再次点击数量 +1")
-                            .text_size(px(12.))
+                            .text_size(px(TEXT_AUX))
                             .text_color(p.muted),
                     ),
             )
@@ -163,7 +163,7 @@ impl App {
             .gap(px(8.))
             .child(
                 Label::new(format!("当前报价 {} 行", self.repair.quote_rows.len()))
-                    .text_size(px(12.))
+                    .text_size(px(TEXT_AUX))
                     .text_color(p.muted),
             )
             .child(div().flex_1())
@@ -176,17 +176,7 @@ impl App {
                         cx.notify();
                     })),
             );
-        v_flex()
-            .w_full()
-            .max_w(px(560.))
-            .max_h(px(600.))
-            .rounded(px(18.))
-            .bg(p.surface)
-            .border_1()
-            .border_color(p.border)
-            .shadow_lg()
-            .p(px(22.))
-            .gap(px(14.))
+        dialog_card(&p, 560., 600.)
             .child(header)
             .child(div().w_full().child(self.input_el("quote_part_kw")))
             .child(
@@ -263,7 +253,7 @@ impl App {
                 .child(
                     div().w(px(14.)).child(
                         Label::new(if already { "✓" } else { "＋" })
-                            .text_size(px(12.))
+                            .text_size(px(TEXT_AUX))
                             .text_color(if already { p.primary } else { p.muted }),
                     ),
                 )
@@ -274,19 +264,19 @@ impl App {
                         .gap(px(2.))
                         .child(
                             Label::new(project_name.clone())
-                                .text_size(px(12.))
+                                .text_size(px(TEXT_AUX))
                                 .text_color(if already { p.muted } else { p.text })
                                 .truncate(),
                         )
                         .child(
                             Label::new("按字典标准工时费带入")
-                                .text_size(px(10.))
+                                .text_size(px(TEXT_MICRO))
                                 .text_color(p.muted),
                         ),
                 )
                 .child(
                     Label::new(fmt_money(labor_cost))
-                        .text_size(px(12.))
+                        .text_size(px(TEXT_AUX))
                         .text_color(p.text),
                 )
                 .child(pill(&p, tag, tone));
@@ -296,7 +286,7 @@ impl App {
             list = list.child(
                 div().px(px(10.)).py(px(14.)).child(
                     Label::new("暂无维修项目，可先到「字典管理 → 维修项目」维护")
-                        .text_size(px(12.))
+                        .text_size(px(TEXT_AUX))
                         .text_color(p.muted),
                 ),
             );
@@ -309,13 +299,13 @@ impl App {
                     .gap(px(4.))
                     .child(
                         Label::new("选择维修项目")
-                            .text_size(px(18.))
+                            .text_size(px(TEXT_MODAL_TITLE))
                             .font_weight(FontWeight::BOLD)
                             .text_color(p.text),
                     )
                     .child(
                         Label::new("点击维修项目加入报价并带入标准工时费；已有项目再次点击数量 +1")
-                            .text_size(px(12.))
+                            .text_size(px(TEXT_AUX))
                             .text_color(p.muted),
                     ),
             )
@@ -335,7 +325,7 @@ impl App {
             .gap(px(8.))
             .child(
                 Label::new(format!("当前报价 {} 行", self.repair.quote_rows.len()))
-                    .text_size(px(12.))
+                    .text_size(px(TEXT_AUX))
                     .text_color(p.muted),
             )
             .child(div().flex_1())
@@ -348,17 +338,7 @@ impl App {
                         cx.notify();
                     })),
             );
-        v_flex()
-            .w_full()
-            .max_w(px(560.))
-            .max_h(px(600.))
-            .rounded(px(18.))
-            .bg(p.surface)
-            .border_1()
-            .border_color(p.border)
-            .shadow_lg()
-            .p(px(22.))
-            .gap(px(14.))
+        dialog_card(&p, 560., 600.)
             .child(header)
             .child(
                 div()
@@ -398,7 +378,7 @@ impl App {
         let body = v_flex()
             .w_full()
             .gap(px(10.))
-            .child(Label::new("工时项目名称").text_size(px(12.)).text_color(p.muted))
+            .child(Label::new("工时项目名称").text_size(px(TEXT_AUX)).text_color(p.muted))
             .child(div().w_full().child(self.input_el("quote_labor_name")))
             .child(
                 h_flex()
@@ -410,7 +390,7 @@ impl App {
                             .flex_1()
                             .min_w(px(0.))
                             .gap(px(6.))
-                            .child(Label::new("工时数").text_size(px(12.)).text_color(p.muted))
+                            .child(Label::new("工时数").text_size(px(TEXT_AUX)).text_color(p.muted))
                             .child(self.input_el("quote_labor_hours")),
                     )
                     .child(
@@ -420,7 +400,7 @@ impl App {
                             .gap(px(6.))
                             .child(
                                 Label::new("工时单价（元）")
-                                    .text_size(px(12.))
+                                    .text_size(px(TEXT_AUX))
                                     .text_color(p.muted),
                             )
                             .child(self.input_el("quote_labor_rate")),
@@ -428,13 +408,13 @@ impl App {
             )
             .child(
                 Label::new(format!("工时合计 {}", fmt_money(preview)))
-                    .text_size(px(13.))
+                    .text_size(px(TEXT_BODY))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.primary),
             )
             .child(
                 Label::new("工时数将作为数量、工时单价作为单价计入报价")
-                    .text_size(px(11.))
+                    .text_size(px(TEXT_MICRO))
                     .text_color(p.muted),
             );
         let footer = h_flex()
@@ -443,7 +423,7 @@ impl App {
             .gap(px(8.))
             .child(
                 Button::new("quote-labor-cancel")
-                    .ghost()
+                    .secondary()
                     .label("取消")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.repair.show_quote_labor = false;
@@ -457,7 +437,7 @@ impl App {
                     .on_click(cx.listener(|this, _, window, cx| {
                         let name = this.text("quote_labor_name", cx).trim().to_string();
                         if name.is_empty() {
-                            this.toast.message = Some("工时项目名称必填".into());
+                            this.toast.error("工时项目名称必填");
                             cx.notify();
                             return;
                         }
@@ -465,19 +445,19 @@ impl App {
                         let hours = match hours_text.parse::<i64>() {
                             Ok(h) if h > 0 => h,
                             _ => {
-                                this.toast.message = Some("工时数必须为大于 0 的整数".into());
+                                this.toast.error("工时数必须为大于 0 的整数");
                                 cx.notify();
                                 return;
                             }
                         };
                         let rate_text = this.text("quote_labor_rate", cx);
                         let Some(rate) = parse_money_cents(&rate_text) else {
-                            this.toast.message = Some("工时单价格式不正确".into());
+                            this.toast.error("工时单价格式不正确");
                             cx.notify();
                             return;
                         };
                         if rate < 0 {
-                            this.toast.message = Some("工时单价不能为负".into());
+                            this.toast.error("工时单价不能为负");
                             cx.notify();
                             return;
                         }
@@ -516,7 +496,7 @@ impl App {
                     )
                     .child(
                         Label::new("登记维修工时与费用")
-                            .text_size(px(12.))
+                            .text_size(px(TEXT_AUX))
                             .text_color(p.muted),
                     ),
             )
@@ -530,16 +510,7 @@ impl App {
                         cx.notify();
                     })),
             );
-        let mut frame = v_flex()
-            .w_full()
-            .max_w(px(520.))
-            .rounded(px(18.))
-            .bg(p.surface)
-            .border_1()
-            .border_color(p.border)
-            .shadow_lg()
-            .p(px(24.))
-            .gap(px(14.))
+        let mut frame = dialog_card(&p, 520., 720.)
             .child(header);
         if self.toast.message.is_some() {
             frame = frame.child(self.toast_banner(&p, cx));
@@ -596,7 +567,7 @@ impl App {
                                         cx.notify();
                                     })),
                             )
-                            .child(Label::new(qty.to_string()).text_size(px(12.)).text_color(p.text))
+                            .child(Label::new(qty.to_string()).text_size(px(TEXT_AUX)).text_color(p.text))
                             .child(
                                 Button::new(format!("quote-plus-{i}"))
                                     .ghost()
@@ -671,7 +642,7 @@ impl App {
                 .gap(px(8.))
                 .child(
                     Button::new("add-quote")
-                        .ghost()
+                        .secondary()
                         .small()
                         .label("＋ 新增空白行")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -685,7 +656,7 @@ impl App {
                 )
                 .child(
                     Button::new("quote-pick-part")
-                        .ghost()
+                        .secondary()
                         .small()
                         .label("＋ 从配件库选择")
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -715,7 +686,7 @@ impl App {
                 )
                 .child(
                     Button::new("quote-pick-project")
-                        .ghost()
+                        .secondary()
                         .small()
                         .label("＋ 维修项目")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -725,7 +696,7 @@ impl App {
                 )
                 .child(
                     Button::new("quote-open-labor")
-                        .ghost()
+                        .secondary()
                         .small()
                         .label("＋ 工时")
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -748,13 +719,13 @@ impl App {
                         self.data.parts.len(),
                         self.dictionary.dicts.repair_projects.len()
                     ))
-                    .text_size(px(11.))
+                    .text_size(px(TEXT_MICRO))
                     .text_color(p.muted),
                 ),
         );
         body = body.child(
             Label::new("「维修项目」「工时」及名称包含「工时」的项目按工时归类；未填写的空行会被忽略")
-                .text_size(px(11.))
+                .text_size(px(TEXT_MICRO))
                 .text_color(p.muted),
         );
         let id = self.repair.selected_repair.clone();
@@ -773,14 +744,14 @@ impl App {
             .gap(px(8.))
             .child(
                 Label::new(format!("报价合计 {}", fmt_money(total)))
-                    .text_size(px(13.))
+                    .text_size(px(TEXT_BODY))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.primary),
             )
             .child(div().flex_1())
             .child(
                 Button::new("quote-cancel")
-                    .ghost()
+                    .secondary()
                     .label("取消")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.repair.show_quote = false;
@@ -828,7 +799,7 @@ impl App {
                             error = Some("请至少填写一条报价明细".into());
                         }
                         if let Some(msg) = error {
-                            this.toast.message = Some(msg);
+                            this.toast.error(msg);
                             cx.notify();
                             return;
                         }

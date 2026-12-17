@@ -19,7 +19,7 @@ impl App {
             .child(div().flex_1())
             .child(
                 Button::new("report-export")
-                    .ghost()
+                    .secondary()
                     .label("导出 CSV")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.with_auth(|a| Task::ExportReport { auth: a.clone() });
@@ -28,7 +28,7 @@ impl App {
             )
             .child(
                 Button::new("report-refresh")
-                    .ghost()
+                    .secondary()
                     .label("刷新报表")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.with_auth(|a| Task::Reports { auth: a.clone() });
@@ -46,7 +46,7 @@ impl App {
         let (series, labels) = self.revenue_series(30);
         let trend = trend_chart(&p, &series, &labels, p.primary);
         let tech = self.data.reports.tech_perf.clone();
-        let colors = [p.primary, p.cyan, p.success, p.warning, p.muted, p.primary];
+        let colors = p.chart_series();
         let share_items: Vec<(String, f32, Hsla)> = tech
             .iter()
             .zip(colors.iter().cycle())
@@ -67,13 +67,13 @@ impl App {
                     .gap(px(10.))
                     .child(
                         Label::new(format!("{:>2}", i + 1))
-                            .text_size(px(12.))
+                            .text_size(px(TEXT_AUX))
                             .text_color(p.primary)
                             .w(px(18.)),
                     )
                     .child(
                         Label::new(part.name.clone())
-                            .text_size(px(12.))
+                            .text_size(px(TEXT_AUX))
                             .text_color(p.text)
                             .w(px(110.))
                             .truncate(),
@@ -100,7 +100,7 @@ impl App {
                     )
                     .child(
                         Label::new(fmt_money(part.sale_price))
-                            .text_size(px(11.))
+                            .text_size(px(TEXT_MICRO))
                             .text_color(p.muted),
                     ),
             );

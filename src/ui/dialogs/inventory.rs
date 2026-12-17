@@ -17,8 +17,8 @@ impl App {
                 .gap(px(8.))
                 .child(div().flex_1().child(self.input_el("move_kw")))
                 .child(
-                    Button::new("move-search")
-                        .ghost()
+                Button::new("move-search")
+                    .secondary()
                         .label("搜索")
                         .on_click(cx.listener(|this, _, _, cx| {
                             let kw = this.text("move_kw", cx);
@@ -100,18 +100,18 @@ impl App {
         let len = parts.len();
         let mut body = v_flex().w_full().gap(px(10.));
         body = body
-            .child(Label::new("配件").text_size(px(12.)).text_color(p.muted))
+            .child(Label::new("配件").text_size(px(TEXT_AUX)).text_color(p.muted))
             .child(cycle_button(&p, current, cx.listener(move |this, _, _, cx| {
                 if len > 0 {
                     this.inventory.adjust_part = (this.inventory.adjust_part + 1) % len;
                 }
                 cx.notify();
             })))
-            .child(Label::new("库存调整（正数入库，负数出库）").text_size(px(12.)).text_color(p.muted))
+            .child(Label::new("库存调整（正数入库，负数出库）").text_size(px(TEXT_AUX)).text_color(p.muted))
             .child(self.input_el("stock_delta"))
-            .child(Label::new("报废数量").text_size(px(12.)).text_color(p.muted))
+            .child(Label::new("报废数量").text_size(px(TEXT_AUX)).text_color(p.muted))
             .child(self.input_el("scrap_qty"))
-            .child(Label::new("原因").text_size(px(12.)).text_color(p.muted))
+            .child(Label::new("原因").text_size(px(TEXT_AUX)).text_color(p.muted))
             .child(self.input_el("stock_reason"));
         let part_scrap = parts.get(self.inventory.adjust_part).cloned();
         let part_adjust = parts.get(self.inventory.adjust_part).cloned();
@@ -121,7 +121,7 @@ impl App {
             .gap(px(8.))
             .child(
                 Button::new("adjust-cancel")
-                    .ghost()
+                    .secondary()
                     .label("取消")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.inventory.show_adjust = false;
@@ -130,20 +130,20 @@ impl App {
             )
             .child(
                 Button::new("scrap-save")
-                    .ghost()
+                    .danger()
                     .label("确认报废")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let Some(part) = part_scrap.clone() else {
-                            this.toast.message = Some("请先选择配件".into());
+                            this.toast.error("请先选择配件");
                             cx.notify();
                             return;
                         };
                         let qty: i64 = this.text("scrap_qty", cx).parse().unwrap_or(0);
                         let reason = this.text("stock_reason", cx);
                         if qty <= 0 {
-                            this.toast.message = Some("报废数量必须大于 0".into());
+                            this.toast.error("报废数量必须大于 0");
                         } else if reason.trim().is_empty() {
-                            this.toast.message = Some("请填写报废原因".into());
+                            this.toast.error("请填写报废原因");
                         } else {
                             this.with_auth(|a| Task::ScrapStock {
                                 auth: a.clone(),
@@ -162,16 +162,16 @@ impl App {
                     .label("保存调整")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let Some(part) = part_adjust.clone() else {
-                            this.toast.message = Some("请先选择配件".into());
+                            this.toast.error("请先选择配件");
                             cx.notify();
                             return;
                         };
                         let delta: i64 = this.text("stock_delta", cx).parse().unwrap_or(0);
                         let reason = this.text("stock_reason", cx);
                         if delta == 0 {
-                            this.toast.message = Some("调整增量不能为 0".into());
+                            this.toast.error("调整增量不能为 0");
                         } else if reason.trim().is_empty() {
-                            this.toast.message = Some("请填写调整原因".into());
+                            this.toast.error("请填写调整原因");
                         } else {
                             this.with_auth(|a| Task::AdjustStock {
                                 auth: a.clone(),
@@ -224,7 +224,7 @@ impl App {
             .gap(px(8.))
             .child(
                 Button::new("stk-cancel")
-                    .ghost()
+                    .danger()
                     .label("作废盘点单")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let Some(sid) = sid_cancel.clone() else { return };
@@ -285,10 +285,10 @@ impl App {
                 .w_full()
                 .items_center()
                 .gap(px(10.))
-                .child(Label::new(format!("单号 {}", d.order_no)).text_size(px(13.)).text_color(p.primary))
+                .child(Label::new(format!("单号 {}", d.order_no)).text_size(px(TEXT_BODY)).text_color(p.primary))
                 .child(pill(&p, purchase_status_label(&d.status), p.text_tone(&d.status)))
-                .child(Label::new(format!("供应商 {}", d.supplier)).text_size(px(12.)).text_color(p.muted))
-                .child(Label::new(format!("实收金额 {}", fmt_money(d.total))).text_size(px(12.)).text_color(p.text)),
+                .child(Label::new(format!("供应商 {}", d.supplier)).text_size(px(TEXT_AUX)).text_color(p.muted))
+                .child(Label::new(format!("实收金额 {}", fmt_money(d.total))).text_size(px(TEXT_AUX)).text_color(p.text)),
         );
         body = body.child(table_header(
             &p,
@@ -322,7 +322,7 @@ impl App {
             .gap(px(8.))
             .child(
                 Button::new("po-close")
-                    .ghost()
+                    .secondary()
                     .label("关闭")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.purchase.show_purchase_detail = false;
@@ -333,8 +333,8 @@ impl App {
         if status == "draft" {
             let id_c = po_id.clone();
             footer = footer.child(
-                Button::new("po-cancel-order")
-                    .ghost()
+                    Button::new("po-cancel-order")
+                        .danger()
                     .label("取消采购单")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let id = id_c.clone();
@@ -347,8 +347,8 @@ impl App {
         let items_ret = items.clone();
         let id_ret = po_id.clone();
         footer = footer.child(
-            Button::new("po-return")
-                .ghost()
+                    Button::new("po-return")
+                .danger()
                 .label("确认退货")
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let lines: Vec<ReceiveLine> = items_ret
@@ -367,7 +367,7 @@ impl App {
                         })
                         .collect();
                     if lines.is_empty() {
-                        this.toast.message = Some("请填写本次退货数量".into());
+                        this.toast.error("请填写本次退货数量");
                     } else {
                         let id = id_ret.clone();
                         this.with_auth(|a| Task::ReturnPurchase { auth: a.clone(), id, lines });
@@ -400,7 +400,7 @@ impl App {
                             })
                             .collect();
                         if lines.is_empty() {
-                            this.toast.message = Some("请填写本次入库数量".into());
+                            this.toast.error("请填写本次入库数量");
                         } else {
                             let id = id_recv.clone();
                             this.with_auth(|a| Task::ReceivePurchase { auth: a.clone(), id, lines });
@@ -435,12 +435,12 @@ impl App {
                 .w_full()
                 .items_center()
                 .gap(px(10.))
-                .child(Label::new(format!("单号 {}", d.order_no)).text_size(px(13.)).text_color(p.primary))
+                .child(Label::new(format!("单号 {}", d.order_no)).text_size(px(TEXT_BODY)).text_color(p.primary))
                 .child(pill(&p, sale_status_label(&d.status), p.text_tone(&d.status)))
-                .child(Label::new(format!("客户 {}", if d.customer.is_empty() { "散客" } else { &d.customer })).text_size(px(12.)).text_color(p.muted))
+                .child(Label::new(format!("客户 {}", if d.customer.is_empty() { "散客" } else { &d.customer })).text_size(px(TEXT_AUX)).text_color(p.muted))
                 .child(
                     Label::new(format!("应收 {} 优惠 {} 已收 {}", fmt_money(d.total), fmt_money(d.discount), fmt_money(d.paid)))
-                        .text_size(px(12.))
+                        .text_size(px(TEXT_AUX))
                         .text_color(p.text),
                 ),
         );
@@ -462,11 +462,11 @@ impl App {
             body = body.child(table_row(&p, cells, false));
         }
         if !d.payments.is_empty() {
-            body = body.child(Label::new("收退款流水").text_size(px(11.)).text_color(p.muted));
+            body = body.child(Label::new("收退款流水").text_size(px(TEXT_MICRO)).text_color(p.muted));
             for pay in &d.payments {
                 body = body.child(
                     Label::new(format!("{} {} {} {}", pay.kind, pay.method, fmt_money(pay.amount), pay.note))
-                        .text_size(px(11.))
+                        .text_size(px(TEXT_MICRO))
                         .text_color(p.muted),
                 );
             }
@@ -476,7 +476,7 @@ impl App {
             h_flex()
                 .items_center()
                 .gap(px(8.))
-                .child(Label::new("收退款方式").text_size(px(12.)).text_color(p.muted))
+                .child(Label::new("收退款方式").text_size(px(TEXT_AUX)).text_color(p.muted))
                 .child(cycle_button(&p, method.label().to_string(), cx.listener(move |this, _, _, cx| {
                     this.repair.pay_method = match this.repair.pay_method {
                         PaymentMethod::Cash => PaymentMethod::Wechat,
@@ -497,7 +497,7 @@ impl App {
             .gap(px(8.))
             .child(
                 Button::new("sale-close")
-                    .ghost()
+                    .secondary()
                     .label("关闭")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.sale.show_sale_detail = false;
@@ -507,13 +507,13 @@ impl App {
         if status == "credit" {
             let id_pay = sid.clone();
             footer = footer.child(
-                Button::new("sale-repay")
-                    .ghost()
+                    Button::new("sale-repay")
+                        .primary()
                     .label("赊账还款")
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let amount = parse_money_cents(&this.text("sale_repay", cx)).unwrap_or(0);
                         if amount <= 0 {
-                            this.toast.message = Some("请输入还款金额".into());
+                            this.toast.error("请输入还款金额");
                         } else {
                             let id = id_pay.clone();
                             let method = this.repair.pay_method;
@@ -527,8 +527,8 @@ impl App {
             if paid == 0 {
                 let id_void = sid.clone();
                 footer = footer.child(
-                    Button::new("sale-void")
-                        .ghost()
+                        Button::new("sale-void")
+                            .danger()
                         .label("作废订单")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let id = id_void.clone();
@@ -559,7 +559,7 @@ impl App {
                             })
                             .collect();
                         if lines.is_empty() {
-                            this.toast.message = Some("请填写本次退货数量".into());
+                            this.toast.error("请填写本次退货数量");
                         } else {
                             let id = id_ret.clone();
                             let method = this.repair.pay_method;
@@ -576,7 +576,7 @@ impl App {
                     .w_full()
                     .items_center()
                     .gap(px(8.))
-                    .child(Label::new("还款金额（元）").text_size(px(12.)).text_color(p.muted))
+                    .child(Label::new("还款金额（元）").text_size(px(TEXT_AUX)).text_color(p.muted))
                     .child(div().w(px(140.)).child(self.input_el("sale_repay"))),
             );
         }
@@ -646,7 +646,7 @@ impl App {
             .gap(px(8.))
             .child(
                 Button::new("retparts-cancel")
-                    .ghost()
+                    .secondary()
                     .label("取消")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.inventory.show_return_parts = false;
@@ -681,12 +681,12 @@ impl App {
                             }
                         }
                         if let Some(msg) = error {
-                            this.toast.message = Some(msg);
+                            this.toast.error(msg);
                             cx.notify();
                             return;
                         }
                         if items.is_empty() {
-                            this.toast.message = Some("请填写本次退料数量".into());
+                            this.toast.error("请填写本次退料数量");
                         } else {
                             let id = order_id.clone();
                             this.with_auth(|a| Task::ReturnParts { auth: a.clone(), id, items });

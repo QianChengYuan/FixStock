@@ -201,7 +201,7 @@ impl App {
                         .child(div().w(px(260.)).child(self.input_el("sup_kw")))
                         .child(
                             Label::new(format!("共 {} 家", filtered.len()))
-                                .text_size(px(12.))
+                                .text_size(px(TEXT_AUX))
                                 .text_color(p.muted),
                         ),
                 )
@@ -229,7 +229,7 @@ impl App {
                 .w_full()
                 .items_center()
                 .gap(px(10.))
-                .child(Label::new(label).text_size(px(12.)).text_color(p.muted).w(px(80.)))
+                .child(Label::new(label).text_size(px(TEXT_AUX)).text_color(p.muted).w(px(80.)))
                 .child(div().flex_1().min_w(px(0.)).child(control))
                 .into_any_element()
         };
@@ -267,7 +267,7 @@ impl App {
             .gap(px(8.))
             .child(
                 Button::new("supplier-form-cancel")
-                    .ghost()
+                    .secondary()
                     .label("取消")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.partner.show_supplier_form = false;
@@ -283,7 +283,7 @@ impl App {
                     .on_click(cx.listener(|this, _, _, cx| {
                         let name = this.text("sup_name", cx).trim().to_string();
                         if name.is_empty() {
-                            this.toast.message = Some("供应商名称必填".into());
+                            this.toast.error("供应商名称必填");
                             cx.notify();
                             return;
                         }
@@ -292,7 +292,7 @@ impl App {
                             .iter()
                             .any(|s| s.name.trim() == name && Some(&s.id) != this.partner.supplier_edit_id.as_ref())
                         {
-                            this.toast.message = Some("供应商名称已存在".into());
+                            this.toast.error("供应商名称已存在");
                             cx.notify();
                             return;
                         }
@@ -340,7 +340,7 @@ impl App {
             )
             .child(
                 Label::new("删除后不可恢复；若该供应商已被采购单引用，将无法删除。")
-                    .text_size(px(12.))
+                    .text_size(px(TEXT_AUX))
                     .text_color(p.muted),
             );
         let footer = h_flex()
@@ -349,7 +349,7 @@ impl App {
             .gap(px(8.))
             .child(
                 Button::new("supplier-del-cancel")
-                    .ghost()
+                    .secondary()
                     .label("取消")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.partner.supplier_delete = None;
