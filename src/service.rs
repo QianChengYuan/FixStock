@@ -3867,6 +3867,7 @@ pub fn delete_dictionary_item(
             ("orders", "store_id"),
             ("inventory", "store_id"),
             ("income_expenses", "store_id"),
+            ("recycle_orders", "store_id"),
         ],
         4 => &[
             ("purchase_orders", "warehouse_id"),
@@ -3877,6 +3878,7 @@ pub fn delete_dictionary_item(
             ("purchase_orders", "payment_method_id"),
             ("orders", "payment_method_id"),
             ("income_expenses", "payment_method_id"),
+            ("recycle_orders", "payment_method_id"),
         ],
         8 => &[("parts", "model_id")],
         9 => &[("parts", "specification_id")],
@@ -4001,26 +4003,37 @@ pub fn list_recycle_orders(pool: &SqlitePool, auth: &AuthContext) -> Result<Vec<
     auth.require(Permission::Inventory)?;
     let conn = pool.get()?;
     let mut s = conn.prepare(
-        "SELECT ro.id,ro.recycle_no,COALESCE(c.name,''),COALESCE(ro.serial_number,''),COALESCE(p.name,''),
-                ro.quantity,ro.price,COALESCE(u.display_name,''),ro.recycle_time,COALESCE(ro.remarks,'')
+        "SELECT ro.id,ro.recycle_no,COALESCE(c.name,''),COALESCE(c.phone,''),COALESCE(ro.serial_number,''),
+                COALESCE(p.name,''),COALESCE(p.sku,''),ro.quantity,ro.price,COALESCE(u.display_name,''),
+                ro.recycle_time,COALESCE(ro.remarks,''),COALESCE(pm.method_name,''),COALESCE(st.store_name,''),
+                COALESCE(ro.status,'normal'),COALESCE(ro.reversed_at,''),COALESCE(ro.reverse_reason,'')
          FROM recycle_orders ro
          LEFT JOIN customers c ON c.id=ro.customer_id
          LEFT JOIN parts p ON p.id=ro.product_id
          LEFT JOIN users u ON u.id=ro.recycler_id
-         ORDER BY ro.recycle_time DESC LIMIT 500",
+         LEFT JOIN payment_methods pm ON pm.id=ro.payment_method_id
+         LEFT JOIN stores st ON st.id=ro.store_id
+         ORDER BY ro.recycle_time DESC, ro.id DESC LIMIT 500",
     )?;
     let rows = s.query_map([], |r| {
         Ok(RecycleRow {
             id: r.get(0)?,
             recycle_no: r.get(1)?,
             customer: r.get(2)?,
-            serial_number: r.get(3)?,
-            part_name: r.get(4)?,
-            quantity: r.get(5)?,
-            price: r.get(6)?,
-            recycler: r.get(7)?,
-            recycle_time: r.get(8)?,
-            remarks: r.get(9)?,
+            phone: r.get(3)?,
+            serial_number: r.get(4)?,
+            part_name: r.get(5)?,
+            part_sku: r.get(6)?,
+            quantity: r.get(7)?,
+            price: r.get(8)?,
+            recycler: r.get(9)?,
+            recycle_time: r.get(10)?,
+            remarks: r.get(11)?,
+            method_name: r.get(12)?,
+            store_name: r.get(13)?,
+            status: r.get(14)?,
+            reversed_at: r.get(15)?,
+            reverse_reason: r.get(16)?,
         })
     })?;
     rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -4037,6 +4050,8 @@ pub fn create_recycle_order(
     part_id: &str,
     qty: i64,
     price: Cents,
+    method_id: &str,
+    store_id: &str,
     remarks: &str,
 ) -> Result<String> {
     auth.require(Permission::Inventory)?;
@@ -4048,30 +4063,33 @@ pub fn create_recycle_order(
     ensure(price >= 0, "回收单价不能为负")?;
     let mut conn = pool.get()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let active: Option<i64> = tx
-        .query_row("SELECT active FROM parts WHERE id=?1", [part_id], |r| r.get(0))
+    let part_info: Option<(i64, String, String)> = tx
+        .query_row(
+            "SELECT active,name,sku FROM parts WHERE id=?1",
+            [part_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
         .optional()?;
-    ensure(active == Some(1), "回收配件不存在或已停用")?;
+    let (active, part_name, part_sku) =
+        part_info.ok_or_else(|| AppError::msg("回收配件不存在或已停用"))?;
+    ensure(active == 1, "回收配件不存在或已停用")?;
+    let method_ok: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM payment_methods WHERE id=?1 AND is_active=1)",
+        [method_id],
+        |r| r.get(0),
+    )?;
+    ensure(method_ok, "收付款方式不存在或已停用")?;
+    let store_ok: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM stores WHERE id=?1)",
+        [store_id],
+        |r| r.get(0),
+    )?;
+    ensure(store_ok, "门店不存在")?;
     let customer_id = find_or_create_customer(&tx, customer_name.trim(), phone.trim())?;
     let id = new_id();
     let no = repo::next_no(&tx, "recycle")?;
-    tx.execute(
-        "INSERT INTO recycle_orders(id,recycle_no,customer_id,serial_number,product_id,quantity,price,recycler_id,recycle_time,remarks)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-        params![
-            id,
-            no,
-            customer_id,
-            serial_number.trim(),
-            part_id,
-            qty,
-            price,
-            auth.user_id,
-            now_str(),
-            remarks.trim()
-        ],
-    )?;
-    repo::apply_in(
+    let now = now_str();
+    let move_id = repo::apply_in(
         &tx,
         part_id,
         qty,
@@ -4082,16 +4100,138 @@ pub fn create_recycle_order(
         "回收入库",
         &auth.user_id,
     )?;
+    let total = price.saturating_mul(qty);
+    let expense_id = if total > 0 {
+        let exp_id = new_id();
+        tx.execute(
+            "INSERT INTO income_expenses(id,income_expense_time,store_id,item_id,payment_method_id,amount,type,operator_id,remarks)
+             VALUES(?1,?2,?3,'iei_recycle_expense',?4,?5,'expense',?6,?7)",
+            params![
+                exp_id,
+                now,
+                store_id,
+                method_id,
+                total,
+                auth.user_id,
+                format!("回收单 {} · {} ×{}", no, part_name, qty)
+            ],
+        )?;
+        Some(exp_id)
+    } else {
+        None
+    };
+    tx.execute(
+        "INSERT INTO recycle_orders(id,recycle_no,customer_id,serial_number,product_id,quantity,price,recycler_id,recycle_time,remarks,
+         payment_method_id,store_id,status,expense_id,stock_move_id)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'normal',?13,?14)",
+        params![
+            id,
+            no,
+            customer_id,
+            serial_number.trim(),
+            part_id,
+            qty,
+            price,
+            auth.user_id,
+            now,
+            remarks.trim(),
+            method_id,
+            store_id,
+            expense_id,
+            move_id
+        ],
+    )?;
     repo::audit(
         &tx,
         &auth.user_id,
         "create_recycle_order",
         "recycle_orders",
         &id,
-        &format!("{} 数量 {} 单价 {} 分", no, qty, price),
+        &format!("{} {} 数量 {} 单价 {} 分", no, part_sku, qty, price),
     )?;
     tx.commit()?;
     Ok(id)
+}
+
+/// 撤销回收单：冲回库存、删除原回收支出，并在单据上保留撤销痕迹。
+pub fn void_recycle_order(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    recycle_id: &str,
+    reason: &str,
+) -> Result<()> {
+    auth.require(Permission::Inventory)?;
+    let reason = reason.trim();
+    ensure(!reason.is_empty(), "请填写撤销原因")?;
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let row: Option<(String, String, i64, String, String, String)> = tx
+        .query_row(
+            "SELECT recycle_no,COALESCE(product_id,''),quantity,COALESCE(status,'normal'),
+                    COALESCE(stock_move_id,''),COALESCE(expense_id,'')
+             FROM recycle_orders WHERE id=?1",
+            [recycle_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let (no, part_id, quantity, status, move_id, expense_id) =
+        row.ok_or_else(|| AppError::msg("回收单不存在或已被删除"))?;
+    ensure(status == "normal", "该回收单已撤销，不能重复撤销")?;
+    ensure(!part_id.trim().is_empty() && quantity > 0, "回收单数据异常，无法撤销")?;
+    let move_id = if move_id.trim().is_empty() {
+        tx.query_row(
+            "SELECT id FROM stock_moves
+             WHERE ref_type='recycle' AND ref_id=?1 AND move_type='IN_RECYCLE' AND reversal_of IS NULL
+             ORDER BY created_at LIMIT 1",
+            [recycle_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    } else {
+        Some(move_id)
+    };
+    let move_id =
+        move_id.ok_or_else(|| AppError::msg("未找到回收入库流水，无法撤销该回收单"))?;
+    let matched: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM stock_moves WHERE id=?1 AND part_id=?2 AND qty=?3 AND move_type='IN_RECYCLE')",
+        params![move_id, part_id, quantity],
+        |r| r.get(0),
+    )?;
+    ensure(matched, "回收入库流水与回收单不一致，无法撤销")?;
+    repo::reverse_move(&tx, &move_id, &auth.user_id).map_err(|e| {
+        AppError::msg(format!(
+            "无法撤销：{}（对应配件可能已被领用或销售，请先退回后再试）",
+            e
+        ))
+    })?;
+    if !expense_id.trim().is_empty() {
+        tx.execute("DELETE FROM income_expenses WHERE id=?1", [expense_id])?;
+    }
+    tx.execute(
+        "UPDATE recycle_orders
+         SET status='void',reversed_at=?2,reversed_by=?3,reverse_reason=?4
+         WHERE id=?1",
+        params![recycle_id, now_str(), auth.user_id, reason],
+    )?;
+    repo::audit(
+        &tx,
+        &auth.user_id,
+        "void_recycle_order",
+        "recycle_orders",
+        recycle_id,
+        &format!("撤销回收单 {}：{}", no, reason),
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 pub fn dashboard(pool: &SqlitePool, auth: &AuthContext) -> Result<DashboardData> {
@@ -4381,12 +4521,38 @@ pub fn export_report_csv(pool: &SqlitePool, auth: &AuthContext) -> Result<String
 }
 
 pub fn backup_now(pool: &SqlitePool) -> Result<String> {
-    let dir = crate::db::data_dir().join("backups");
+    // 备份始终落在当前数据库文件所在目录，保证测试库和自定义数据目录都不会
+    // 误写到软件安装目录，也不会清掉其它数据库的旧备份。
+    let dir = {
+        let conn = pool.get()?;
+        let mut stmt = conn.prepare("PRAGMA database_list")?;
+        let mut rows = stmt.query([])?;
+        let mut path = std::path::PathBuf::new();
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(1)?;
+            if name == "main" {
+                let file: String = row.get(2)?;
+                if !file.is_empty() {
+                    path = std::path::PathBuf::from(file);
+                }
+                break;
+            }
+        }
+        path.parent()
+            .map(|dir| dir.join("backups"))
+            .unwrap_or_else(|| crate::db::data_dir().join("backups"))
+    };
     std::fs::create_dir_all(&dir)?;
-    let name = format!(
-        "fixstock_{}.db",
+    let base = format!(
+        "fixstock_{}",
         chrono::Local::now().format("%Y%m%d_%H%M%S")
     );
+    let mut name = format!("{base}.db");
+    let mut suffix = 1;
+    while dir.join(&name).exists() {
+        suffix += 1;
+        name = format!("{base}_{suffix}.db");
+    }
     let path = dir.join(&name);
     let conn = pool.get()?;
     let sql = format!(
@@ -4466,4 +4632,694 @@ pub fn auto_backup_if_due(pool: &SqlitePool) -> Result<Option<String>> {
         }
     }
     Ok(Some(backup_now(pool)?))
+}
+
+/// 判断当前是否已有业务数据（不含仅作审计用途的日志）。
+fn business_data_exists(tx: &rusqlite::Transaction<'_>) -> Result<bool> {
+    const TABLES: &[&str] = &[
+        "customers",
+        "devices",
+        "suppliers",
+        "parts",
+        "inventory",
+        "stock_moves",
+        "stocktakes",
+        "repair_orders",
+        "purchase_orders",
+        "orders",
+        "recycle_orders",
+        "income_expenses",
+    ];
+    for table in TABLES {
+        let sql = format!("SELECT EXISTS(SELECT 1 FROM {table})");
+        let exists: i64 = tx.query_row(&sql, [], |r| r.get(0))?;
+        if exists != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// 当前业务表的记录总数，供设置页判断是否允许载入测试数据。
+pub fn business_data_count(pool: &SqlitePool) -> Result<i64> {
+    let mut conn = pool.get()?;
+    let tx = conn.transaction()?;
+    let mut total = 0i64;
+    for table in [
+        "customers",
+        "devices",
+        "suppliers",
+        "parts",
+        "inventory",
+        "stock_moves",
+        "stocktakes",
+        "repair_orders",
+        "purchase_orders",
+        "orders",
+        "recycle_orders",
+        "income_expenses",
+    ] {
+        let sql = format!("SELECT COUNT(*) FROM {table}");
+        total += tx.query_row(&sql, [], |r| r.get::<_, i64>(0))?;
+    }
+    Ok(total)
+}
+
+fn sql_has_rows(tx: &rusqlite::Transaction<'_>, sql: &str) -> Result<bool> {
+    let v: i64 = tx.query_row(sql, [], |r| r.get(0))?;
+    Ok(v != 0)
+}
+
+/// 按用户勾选的业务范围清理数据：先自动备份，再在单一事务中完成校验、删除与序号重置。
+/// 账号、角色、门店、仓库、收付款方式、基础字典与机型库始终保留。
+pub fn clear_business_data(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    scope: &ClearDataScope,
+) -> Result<String> {
+    ensure(auth.role == Role::Admin, "仅管理员可清空数据")?;
+    ensure(scope.any(), "请至少选择一个需要清空的数据范围")?;
+
+    // 清空前先落一份完整备份；即使后续校验失败也不会丢失现有数据。
+    let backup = backup_now(pool)?;
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+    if scope.customers {
+        if !scope.repairs
+            && sql_has_rows(&tx, "SELECT EXISTS(SELECT 1 FROM repair_orders)")?
+        {
+            return Err(AppError::msg(
+                "客户与设备仍被维修工单引用，请同时勾选「维修工单」",
+            ));
+        }
+        if !scope.sales
+            && sql_has_rows(
+                &tx,
+                "SELECT EXISTS(SELECT 1 FROM orders WHERE customer_id IS NOT NULL)",
+            )?
+        {
+            return Err(AppError::msg(
+                "客户仍被销售单引用，请同时勾选「销售单」",
+            ));
+        }
+        if !scope.recycles
+            && sql_has_rows(&tx, "SELECT EXISTS(SELECT 1 FROM recycle_orders)")?
+        {
+            return Err(AppError::msg(
+                "客户仍被回收单引用，请同时勾选「回收单」",
+            ));
+        }
+    }
+    if scope.suppliers
+        && !scope.purchases
+        && sql_has_rows(
+            &tx,
+            "SELECT EXISTS(SELECT 1 FROM purchase_orders) OR EXISTS(SELECT 1 FROM purchase_returns)",
+        )?
+    {
+        return Err(AppError::msg(
+            "供应商仍被采购单引用，请同时勾选「采购单」",
+        ));
+    }
+    if scope.inventory {
+        if !scope.repairs
+            && sql_has_rows(
+                &tx,
+                "SELECT EXISTS(SELECT 1 FROM repair_quote_items WHERE part_id IS NOT NULL) OR EXISTS(SELECT 1 FROM repair_part_usages)",
+            )?
+        {
+            return Err(AppError::msg(
+                "配件仍被维修工单引用，请同时勾选「维修工单」",
+            ));
+        }
+        if !scope.purchases
+            && sql_has_rows(
+                &tx,
+                "SELECT EXISTS(SELECT 1 FROM purchase_items) OR EXISTS(SELECT 1 FROM purchase_returns) OR EXISTS(SELECT 1 FROM purchase_return_items)",
+            )?
+        {
+            return Err(AppError::msg(
+                "配件仍被采购单引用，请同时勾选「采购单」",
+            ));
+        }
+        if !scope.sales
+            && sql_has_rows(
+                &tx,
+                "SELECT EXISTS(SELECT 1 FROM order_items) OR EXISTS(SELECT 1 FROM sales_returns) OR EXISTS(SELECT 1 FROM sales_return_items)",
+            )?
+        {
+            return Err(AppError::msg(
+                "配件仍被销售单引用，请同时勾选「销售单」",
+            ));
+        }
+        if !scope.recycles
+            && sql_has_rows(&tx, "SELECT EXISTS(SELECT 1 FROM recycle_orders)")?
+        {
+            return Err(AppError::msg(
+                "配件仍被回收单引用，请同时勾选「回收单」",
+            ));
+        }
+    }
+
+    // 删除顺序按外键依赖从子到父；未勾选的模块不做任何修改。
+    if scope.repairs {
+        tx.execute("UPDATE repair_orders SET warranty_id=NULL, parent_order_id=NULL", [])?;
+        tx.execute("DELETE FROM repair_logs", [])?;
+        tx.execute("DELETE FROM repair_part_usages", [])?;
+        tx.execute("DELETE FROM repair_quote_items", [])?;
+        tx.execute("DELETE FROM warranties", [])?;
+        tx.execute("DELETE FROM repair_orders", [])?;
+        tx.execute("DELETE FROM payments WHERE ref_type='repair'", [])?;
+    }
+    if scope.sales {
+        tx.execute("DELETE FROM sales_return_items", [])?;
+        tx.execute("DELETE FROM sales_returns", [])?;
+        tx.execute("DELETE FROM order_items", [])?;
+        tx.execute("DELETE FROM orders", [])?;
+        tx.execute("DELETE FROM payments WHERE ref_type='sale'", [])?;
+    }
+    if scope.purchases {
+        tx.execute("DELETE FROM purchase_return_items", [])?;
+        tx.execute("DELETE FROM purchase_returns", [])?;
+        tx.execute("DELETE FROM purchase_items", [])?;
+        tx.execute("DELETE FROM purchase_orders", [])?;
+    }
+    if scope.recycles {
+        tx.execute(
+            "DELETE FROM income_expenses WHERE id IN (SELECT expense_id FROM recycle_orders WHERE expense_id IS NOT NULL)",
+            [],
+        )?;
+        tx.execute("DELETE FROM recycle_orders", [])?;
+    }
+    if scope.finance {
+        tx.execute("DELETE FROM income_expenses", [])?;
+        tx.execute(
+            "UPDATE recycle_orders SET expense_id=NULL WHERE expense_id IS NOT NULL",
+            [],
+        )?;
+    }
+    if scope.inventory {
+        tx.execute("DELETE FROM stocktake_items", [])?;
+        tx.execute("DELETE FROM stocktakes", [])?;
+        tx.execute("UPDATE stock_moves SET reversal_of=NULL", [])?;
+        tx.execute("DELETE FROM stock_moves", [])?;
+        tx.execute("DELETE FROM inventory", [])?;
+        tx.execute("DELETE FROM product_images", [])?;
+        tx.execute("DELETE FROM part_compat", [])?;
+        tx.execute("DELETE FROM parts", [])?;
+        tx.execute(
+            "UPDATE sequences SET current=0 WHERE name IN ('part','stocktake')",
+            [],
+        )?;
+    }
+    if scope.customers {
+        tx.execute("DELETE FROM devices", [])?;
+        tx.execute("DELETE FROM customers", [])?;
+    }
+    if scope.suppliers {
+        tx.execute("DELETE FROM suppliers", [])?;
+    }
+    if scope.audit_logs {
+        tx.execute("DELETE FROM audit_logs", [])?;
+    }
+    if scope.repairs {
+        tx.execute("UPDATE sequences SET current=0 WHERE name='repair'", [])?;
+    }
+    if scope.purchases {
+        tx.execute(
+            "UPDATE sequences SET current=0 WHERE name IN ('purchase','purchase_return')",
+            [],
+        )?;
+    }
+    if scope.sales {
+        tx.execute(
+            "UPDATE sequences SET current=0 WHERE name IN ('sale','sale_return')",
+            [],
+        )?;
+    }
+    if scope.recycles {
+        tx.execute("UPDATE sequences SET current=0 WHERE name='recycle'", [])?;
+    }
+    let labels = scope.selected_labels().join("、");
+    repo::audit(
+        &tx,
+        &auth.user_id,
+        "clear_business_data",
+        "database",
+        "business_data",
+        &format!("清空范围：{labels}"),
+    )?;
+    tx.commit()?;
+    Ok(backup)
+}
+
+/// 向空业务库载入一套完整、可操作的演示数据；已有业务数据时必须先清空。
+pub fn load_demo_data(pool: &SqlitePool, auth: &AuthContext) -> Result<()> {
+    ensure(auth.role == Role::Admin, "仅管理员可载入测试数据")?;
+    {
+        let mut conn = pool.get()?;
+        let tx = conn.transaction()?;
+        ensure(
+            !business_data_exists(&tx)?,
+            "数据库中已有业务数据，请先在设置中清空全部业务数据后再载入测试数据"
+        )?;
+    }
+    let dicts = list_dictionaries(pool)?;
+    let store_main = dicts
+        .stores
+        .iter()
+        .find(|(_, name)| name == "总店")
+        .or_else(|| dicts.stores.first())
+        .map(|(id, _)| id.clone())
+        .ok_or_else(|| AppError::msg("缺少门店基础数据"))?;
+    let cash_id = dicts
+        .payment_methods
+        .iter()
+        .find(|(_, name)| name == "现金")
+        .or_else(|| dicts.payment_methods.first())
+        .map(|(id, _)| id.clone())
+        .ok_or_else(|| AppError::msg("缺少付款方式基础数据"))?;
+    let customer_category = dicts
+        .customer_categories
+        .first()
+        .map(|(_, name)| name.clone())
+        .unwrap_or_else(|| "个人客户".into());
+    let customer_level = dicts
+        .customer_levels
+        .iter()
+        .find(|(_, name)| name == "普通客户")
+        .or_else(|| dicts.customer_levels.first())
+        .map(|(_, name)| name.clone())
+        .unwrap_or_else(|| "普通客户".into());
+    let supplier_category = dicts
+        .supplier_categories
+        .first()
+        .map(|(_, name)| name.clone())
+        .unwrap_or_else(|| "配件批发商".into());
+    let other_expense_id = dicts
+        .income_expense_items
+        .iter()
+        .find(|(_, name, kind)| name == "其他支出" && kind == "expense")
+        .map(|(id, _, _)| id.clone())
+        .ok_or_else(|| AppError::msg("缺少「其他支出」收支项目"))?;
+    let other_income_id = dicts
+        .income_expense_items
+        .iter()
+        .find(|(_, name, kind)| name == "其他收入" && kind == "income")
+        .map(|(id, _, _)| id.clone())
+        .ok_or_else(|| AppError::msg("缺少「其他收入」收支项目"))?;
+
+    // 1. 客户
+    let c_zhang = save_customer(
+        pool,
+        auth,
+        &CustomerDraft {
+            name: "张伟".into(),
+            phone: "13800138001".into(),
+            note: "演示数据：个人客户".into(),
+            category: customer_category.clone(),
+            level: customer_level.clone(),
+            contact_person: "张伟".into(),
+            email: String::new(),
+            address: "深圳市南山区科技园".into(),
+        },
+    )?;
+    let c_li = save_customer(
+        pool,
+        auth,
+        &CustomerDraft {
+            name: "李娜".into(),
+            phone: "13900139002".into(),
+            note: "演示数据：个人客户".into(),
+            category: customer_category.clone(),
+            level: customer_level.clone(),
+            contact_person: "李娜".into(),
+            email: String::new(),
+            address: "深圳市福田区华强北".into(),
+        },
+    )?;
+    let c_company = save_customer(
+        pool,
+        auth,
+        &CustomerDraft {
+            name: "深圳星辰科技有限公司".into(),
+            phone: "13700137003".into(),
+            note: "演示数据：企业客户".into(),
+            category: "企业客户".into(),
+            level: customer_level.clone(),
+            contact_person: "王经理".into(),
+            email: "wang@example.com".into(),
+            address: "深圳市宝安区新安街道".into(),
+        },
+    )?;
+
+    // 2. 供应商
+    save_supplier(
+        pool,
+        auth,
+        &SupplierDraft {
+            name: "华强北数码配件批发".into(),
+            phone: "13612345678".into(),
+            contact_person: "陈经理".into(),
+            category: supplier_category.clone(),
+            address: "深圳市福田区华强北路".into(),
+            note: "演示数据：屏幕、电池".into(),
+        },
+        None,
+    )?;
+    save_supplier(
+        pool,
+        auth,
+        &SupplierDraft {
+            name: "精工配件厂".into(),
+            phone: "13712345678".into(),
+            contact_person: "刘厂长".into(),
+            category: "配件厂商".into(),
+            address: "东莞市长安镇工业区".into(),
+            note: "演示数据：原装配件".into(),
+        },
+        None,
+    )?;
+
+    // 3. 机型与配件档案
+    let models = list_models(pool)?;
+    let find_model = |brand: &str, name: &str| -> Result<Model> {
+        models
+            .iter()
+            .find(|m| {
+                m.brand.eq_ignore_ascii_case(brand) && m.name.eq_ignore_ascii_case(name)
+            })
+            .cloned()
+            .ok_or_else(|| AppError::msg(format!("缺少机型 {brand} {name}")))
+    };
+    let m_iphone14 = find_model("Apple", "iPhone 14")?;
+    let m_iphone15 = find_model("Apple", "iPhone 15")?;
+    let m_mate60 = find_model("Huawei", "Mate 60")?;
+    let compat_14 = format!("{} {}", m_iphone14.brand, m_iphone14.name);
+    let compat_15 = format!("{} {}", m_iphone15.brand, m_iphone15.name);
+    let compat_mate = format!("{} {}", m_mate60.brand, m_mate60.name);
+
+    let parts_draft = vec![
+        PartDraft {
+            sku: String::new(),
+            barcode: String::new(),
+            name: "iPhone 14 屏幕总成".into(),
+            category: "屏幕总成".into(),
+            brand: "Apple".into(),
+            sale_price: 68000,
+            min_qty: 2,
+            compat_models: vec![compat_14.clone(), compat_15.clone()],
+            cost_price: 42000,
+            specification: "国产".into(),
+            initial_stock: 5,
+            expiry_date: 90,
+            remarks: "演示数据：屏幕总成".into(),
+        },
+        PartDraft {
+            sku: String::new(),
+            barcode: String::new(),
+            name: "iPhone 14 电池".into(),
+            category: "电池".into(),
+            brand: "Apple".into(),
+            sale_price: 18000,
+            min_qty: 10,
+            compat_models: vec![compat_14.clone()],
+            cost_price: 8000,
+            specification: "国产".into(),
+            initial_stock: 8,
+            expiry_date: 180,
+            remarks: "演示数据：电池（用于低库存预警）".into(),
+        },
+        PartDraft {
+            sku: String::new(),
+            barcode: String::new(),
+            name: "华为 Mate 60 屏幕总成".into(),
+            category: "屏幕总成".into(),
+            brand: "Huawei".into(),
+            sale_price: 98000,
+            min_qty: 2,
+            compat_models: vec![compat_mate.clone()],
+            cost_price: 62000,
+            specification: "原装".into(),
+            initial_stock: 3,
+            expiry_date: 90,
+            remarks: "演示数据：原装屏幕".into(),
+        },
+        PartDraft {
+            sku: String::new(),
+            barcode: String::new(),
+            name: "Type-C 充电口排线".into(),
+            category: "排线".into(),
+            brand: "其他".into(),
+            sale_price: 8000,
+            min_qty: 5,
+            compat_models: vec![compat_14.clone(), compat_mate.clone()],
+            cost_price: 2500,
+            specification: "通用".into(),
+            initial_stock: 10,
+            expiry_date: 180,
+            remarks: "演示数据：通用排线".into(),
+        },
+    ];
+    for draft in &parts_draft {
+        save_part(pool, auth, draft, None)?;
+    }
+    let parts = list_parts(pool, "")?;
+    let part_id = |name: &str| -> String {
+        parts
+            .iter()
+            .find(|p| p.name == name)
+            .map(|p| p.id.clone())
+            .unwrap_or_default()
+    };
+    let p_screen = part_id("iPhone 14 屏幕总成");
+    let p_battery = part_id("iPhone 14 电池");
+    let p_mate_screen = part_id("华为 Mate 60 屏幕总成");
+    let p_cable = part_id("Type-C 充电口排线");
+
+    // 4. 采购并入库：iPhone 14 屏幕总成 ×3，追加到期初库存
+    let po = create_purchase(
+        pool,
+        auth,
+        "华强北数码配件批发",
+        &[ReceiveLine {
+            part_id: p_screen.clone(),
+            qty: 3,
+            unit_cost: 42000,
+        }],
+    )?;
+    receive_purchase(
+        pool,
+        auth,
+        &po,
+        &[ReceiveLine {
+            part_id: p_screen.clone(),
+            qty: 3,
+            unit_cost: 42000,
+        }],
+    )?;
+
+    // 5A. 维修工单：已完成、已收款、已取机并生成质保
+    let r1 = create_repair(
+        pool,
+        auth,
+        &RepairDraft {
+            customer_name: "张伟".into(),
+            phone: "13800138001".into(),
+            model_id: m_iphone14.id.clone(),
+            imei: "DEMO-IMEI-0001".into(),
+            fault_desc: "屏幕摔碎，触控失灵".into(),
+        },
+    )?;
+    start_inspect(pool, auth, &r1)?;
+    set_quote(
+        pool,
+        auth,
+        &r1,
+        &[
+            QuoteItem {
+                part_id: None,
+                name: "人工维修费".into(),
+                qty: 1,
+                unit_price: 12000,
+                is_labor: true,
+            },
+            QuoteItem {
+                part_id: Some(p_screen.clone()),
+                name: "iPhone 14 屏幕总成".into(),
+                qty: 1,
+                unit_price: 68000,
+                is_labor: false,
+            },
+        ],
+    )?;
+    confirm_quote(pool, auth, &r1)?;
+    consume_parts(
+        pool,
+        auth,
+        &r1,
+        &[ConsumeItem {
+            part_id: p_screen.clone(),
+            name: "iPhone 14 屏幕总成".into(),
+            qty: 1,
+            charge_type: ChargeType::Normal,
+        }],
+    )?;
+    finish_repair(pool, auth, &r1, 80000)?;
+    pay_repair(pool, auth, &r1, 80000, PaymentMethod::Wechat)?;
+    pickup_repair(pool, auth, &r1)?;
+
+    // 5B. 维修工单：待取机（已收定金 ¥100，待收余额 ¥180）
+    let r2 = create_repair(
+        pool,
+        auth,
+        &RepairDraft {
+            customer_name: "李娜".into(),
+            phone: "13900139002".into(),
+            model_id: m_iphone15.id.clone(),
+            imei: "DEMO-IMEI-0002".into(),
+            fault_desc: "电池续航短，掉电快".into(),
+        },
+    )?;
+    start_inspect(pool, auth, &r2)?;
+    set_quote(
+        pool,
+        auth,
+        &r2,
+        &[
+            QuoteItem {
+                part_id: None,
+                name: "人工维修费".into(),
+                qty: 1,
+                unit_price: 10000,
+                is_labor: true,
+            },
+            QuoteItem {
+                part_id: Some(p_battery.clone()),
+                name: "iPhone 14 电池".into(),
+                qty: 1,
+                unit_price: 18000,
+                is_labor: false,
+            },
+        ],
+    )?;
+    confirm_quote(pool, auth, &r2)?;
+    add_deposit(pool, auth, &r2, 10000, PaymentMethod::Wechat)?;
+    consume_parts(
+        pool,
+        auth,
+        &r2,
+        &[ConsumeItem {
+            part_id: p_battery.clone(),
+            name: "iPhone 14 电池".into(),
+            qty: 1,
+            charge_type: ChargeType::Normal,
+        }],
+    )?;
+    finish_repair(pool, auth, &r2, 28000)?;
+
+    // 5C. 维修工单：维修中（已确认报价，尚未领料完工）
+    let r3 = create_repair(
+        pool,
+        auth,
+        &RepairDraft {
+            customer_name: "深圳星辰科技有限公司".into(),
+            phone: "13700137003".into(),
+            model_id: m_mate60.id.clone(),
+            imei: "DEMO-IMEI-0003".into(),
+            fault_desc: "进水后无法开机".into(),
+        },
+    )?;
+    start_inspect(pool, auth, &r3)?;
+    set_quote(
+        pool,
+        auth,
+        &r3,
+        &[
+            QuoteItem {
+                part_id: None,
+                name: "人工维修费".into(),
+                qty: 1,
+                unit_price: 20000,
+                is_labor: true,
+            },
+            QuoteItem {
+                part_id: Some(p_mate_screen.clone()),
+                name: "华为 Mate 60 屏幕总成".into(),
+                qty: 1,
+                unit_price: 98000,
+                is_labor: false,
+            },
+        ],
+    )?;
+    confirm_quote(pool, auth, &r3)?;
+
+    // 6. 销售单：李娜购买 iPhone 14 电池 ×1，微信全额收款
+    create_sale(
+        pool,
+        auth,
+        &[SaleItem {
+            part_id: p_battery.clone(),
+            name: "iPhone 14 电池".into(),
+            qty: 1,
+            unit_price: 18000,
+        }],
+        PaymentMethod::Wechat,
+        18000,
+        0,
+        Some(&c_li),
+    )?;
+
+    // 7. 回收单：回收 Type-C 充电口排线 ×2，现金支付并自动登记回收支出
+    create_recycle_order(
+        pool,
+        auth,
+        "李娜",
+        "13900139002",
+        "DEMO-RC-0001",
+        &p_cable,
+        2,
+        3000,
+        &cash_id,
+        &store_main,
+        "演示数据：回收旧配件",
+    )?;
+
+    // 8. 手工收支流水
+    create_income_expense(
+        pool,
+        auth,
+        "expense",
+        &other_expense_id,
+        12000,
+        &cash_id,
+        &store_main,
+        "演示数据：门店日常耗材",
+    )?;
+    create_income_expense(
+        pool,
+        auth,
+        "income",
+        &other_income_id,
+        20000,
+        &cash_id,
+        &store_main,
+        "演示数据：旧机残值收入",
+    )?;
+
+    // 保留客户与工单的引用，确保测试数据生成完整。
+    let _ = (&c_zhang, &c_company, &r1, &r2, &r3, &r3);
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    repo::audit(
+        &tx,
+        &auth.user_id,
+        "load_demo_data",
+        "database",
+        "demo_data",
+        "载入测试数据：客户 3、供应商 2、配件 4、采购 1、维修 3、销售 1、回收 1、收支 2",
+    )?;
+    tx.commit()?;
+    Ok(())
 }

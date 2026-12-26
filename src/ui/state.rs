@@ -243,7 +243,19 @@ pub(crate) struct FinanceUi {
     pub(crate) expense_method_idx: usize,
     pub(crate) expense_store_idx: usize,
     pub(crate) show_recycle: bool,
-    pub(crate) recycle_part_idx: usize,
+    pub(crate) recycle_part_id: String,
+    pub(crate) recycle_method_idx: usize,
+    pub(crate) recycle_store_idx: usize,
+    pub(crate) show_recycle_part_picker: bool,
+    pub(crate) recycle_part_kw_sub: Option<Subscription>,
+    pub(crate) show_recycle_customer_picker: bool,
+    pub(crate) recycle_cust_kw_sub: Option<Subscription>,
+    pub(crate) recycle_detail_id: Option<String>,
+    pub(crate) recycle_void: Option<String>,
+    pub(crate) recycle_tab: usize,
+    pub(crate) recycle_kw_sub: Option<Subscription>,
+    pub(crate) recycle_qty_sub: Option<Subscription>,
+    pub(crate) recycle_price_sub: Option<Subscription>,
 }
 
 /// 基础资料首页的分类入口；点击后在对话框内完成该类资料的管理。
@@ -344,6 +356,9 @@ impl Default for UpdateState {
 pub(crate) struct SettingsUi {
     pub(crate) settings_synced: bool,
     pub(crate) show_user: bool,
+    pub(crate) show_demo_seed: bool,
+    pub(crate) show_clear_data: bool,
+    pub(crate) clear_scope: ClearDataScope,
     pub(crate) user_edit_id: Option<String>,
     pub(crate) user_role: AppRole,
     pub(crate) user_active: bool,
@@ -355,6 +370,9 @@ impl Default for SettingsUi {
         Self {
             settings_synced: false,
             show_user: false,
+            show_demo_seed: false,
+            show_clear_data: false,
+            clear_scope: ClearDataScope::default(),
             user_edit_id: None,
             user_role: AppRole::Admin,
             user_active: true,

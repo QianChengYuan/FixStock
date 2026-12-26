@@ -55,6 +55,9 @@ fn audit_action_label(action: &str) -> &str {
         "delete_dictionary_item" => "删除基础资料",
         "create_income_expense" => "新增收支记录",
         "create_recycle_order" => "回收登记",
+        "void_recycle_order" => "撤销回收",
+        "load_demo_data" => "载入测试数据",
+        "clear_business_data" => "清空业务数据",
         _ => action,
     }
 }
@@ -241,7 +244,42 @@ impl App {
             .as_ref()
             .map(|a| a.can(Permission::ManageUsers))
             .unwrap_or(false);
-        let head = page_title(&p, "设置", "账号安全、门店参数、数据备份与操作日志");
+        let can_manage_data = self
+            .session
+            .auth
+            .as_ref()
+            .map(|a| a.role == AppRole::Admin)
+            .unwrap_or(false);
+        let mut head = h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(8.))
+            .child(page_title(&p, "设置", "账号安全、门店参数、数据备份与操作日志"))
+            .child(div().flex_1());
+        if can_manage_data {
+            head = head
+                .child(
+                    Button::new("open-demo-seed")
+                        .secondary()
+                        .small()
+                        .label("载入测试数据")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings_ui.show_demo_seed = true;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("open-clear-data")
+                        .danger()
+                        .small()
+                        .label("清空数据")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings_ui.clear_scope = ClearDataScope::default();
+                            this.settings_ui.show_clear_data = true;
+                            cx.notify();
+                        })),
+                );
+        }
 
         let mut account = v_flex().w_full().gap(px(10.));
         if let Some(auth) = &self.session.auth {

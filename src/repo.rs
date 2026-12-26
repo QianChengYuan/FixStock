@@ -171,6 +171,11 @@ pub fn reverse_move(tx: &Transaction, move_id: &str, operator: &str) -> Result<(
     let new_amount = old_amount - amount;
     ensure(new_qty >= 0, "冲销后库存数量不能为负")?;
     ensure(new_amount >= 0, "冲销后库存金额不能为负")?;
+    let new_avg = if new_qty > 0 {
+        (new_amount * 100 + new_qty / 2) / new_qty
+    } else {
+        0
+    };
     let id = new_id();
     tx.execute(
         "INSERT INTO stock_moves(id, part_id, move_type, qty, unit_cost, amount, ref_type, ref_id, reversal_of, note, operator, created_at)
@@ -178,10 +183,10 @@ pub fn reverse_move(tx: &Transaction, move_id: &str, operator: &str) -> Result<(
         params![id, part_id, -qty, unit_cost, -amount, ref_type, ref_id, move_id, operator, now_str()],
     )?;
     tx.execute(
-        "UPDATE inventory SET qty=?2, total_amount=?3, updated_at=?4,
+        "UPDATE inventory SET qty=?2, avg_cost=?3, total_amount=?4, updated_at=?5,
          stock_status=CASE WHEN ?2 <= COALESCE((SELECT min_qty FROM parts WHERE id=?1),0) THEN 'alert' ELSE 'normal' END
          WHERE part_id=?1",
-        params![part_id, new_qty, new_amount, now_str()],
+        params![part_id, new_qty, new_avg, new_amount, now_str()],
     )?;
     Ok(())
 }

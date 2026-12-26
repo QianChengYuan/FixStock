@@ -662,13 +662,38 @@ pub struct RecycleRow {
     pub id: String,
     pub recycle_no: String,
     pub customer: String,
+    pub phone: String,
     pub serial_number: String,
+    pub part_sku: String,
     pub part_name: String,
     pub quantity: i64,
     pub price: Cents,
     pub recycler: String,
     pub recycle_time: String,
     pub remarks: String,
+    pub method_name: String,
+    pub store_name: String,
+    pub status: String,
+    pub reversed_at: String,
+    pub reverse_reason: String,
+}
+
+impl RecycleRow {
+    pub fn total(&self) -> Cents {
+        self.price.saturating_mul(self.quantity)
+    }
+
+    pub fn is_void(&self) -> bool {
+        self.status == "void"
+    }
+
+    pub fn status_label(&self) -> &'static str {
+        if self.is_void() {
+            "已撤销"
+        } else {
+            "已入库"
+        }
+    }
 }
 #[derive(Clone, Debug, Default)]
 pub struct Dictionaries {
@@ -733,4 +758,79 @@ pub struct ReceiveLine {
     pub part_id: String,
     pub qty: i64,
     pub unit_cost: Cents,
+}
+
+/// 设置页「清空数据」允许按业务模块选择范围。
+/// 只清理业务记录，账号、角色、门店、基础字典与机型库始终保留。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClearDataScope {
+    pub customers: bool,
+    pub suppliers: bool,
+    pub inventory: bool,
+    pub repairs: bool,
+    pub purchases: bool,
+    pub sales: bool,
+    pub recycles: bool,
+    pub finance: bool,
+    pub audit_logs: bool,
+}
+
+impl ClearDataScope {
+    pub fn all() -> Self {
+        Self {
+            customers: true,
+            suppliers: true,
+            inventory: true,
+            repairs: true,
+            purchases: true,
+            sales: true,
+            recycles: true,
+            finance: true,
+            audit_logs: true,
+        }
+    }
+
+    pub fn any(&self) -> bool {
+        self.customers
+            || self.suppliers
+            || self.inventory
+            || self.repairs
+            || self.purchases
+            || self.sales
+            || self.recycles
+            || self.finance
+            || self.audit_logs
+    }
+
+    pub fn selected_labels(&self) -> Vec<&'static str> {
+        let mut labels = Vec::new();
+        if self.customers {
+            labels.push("客户与设备");
+        }
+        if self.suppliers {
+            labels.push("供应商");
+        }
+        if self.inventory {
+            labels.push("库存与配件");
+        }
+        if self.repairs {
+            labels.push("维修工单");
+        }
+        if self.purchases {
+            labels.push("采购单");
+        }
+        if self.sales {
+            labels.push("销售单");
+        }
+        if self.recycles {
+            labels.push("回收单");
+        }
+        if self.finance {
+            labels.push("收支流水");
+        }
+        if self.audit_logs {
+            labels.push("操作日志");
+        }
+        labels
+    }
 }

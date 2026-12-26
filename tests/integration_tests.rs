@@ -1393,6 +1393,39 @@ fn finance_recycle_customer_and_part_extensions() {
     service::add_dictionary_item(&pool, &auth, 14, "测试模板", "内容 {name}", "").unwrap();
     assert!(service::add_dictionary_item(&pool, &auth, 15, "日志", "", "").is_err());
 
+    let rdicts = service::list_dictionaries(&pool).unwrap();
+    let rec_method = rdicts.payment_methods[0].0.clone();
+    let rec_method_name = rdicts.payment_methods[0].1.clone();
+    let rec_store = rdicts.stores[0].0.clone();
+    let rec_store_name = rdicts.stores[0].1.clone();
+    assert!(service::create_recycle_order(
+        &pool,
+        &auth,
+        "回收客户",
+        "13800001111",
+        "SN-BAD",
+        &part.id,
+        1,
+        100,
+        "missing-method",
+        &rec_store,
+        "",
+    )
+    .is_err());
+    assert!(service::create_recycle_order(
+        &pool,
+        &auth,
+        "回收客户",
+        "13800001111",
+        "SN-BAD",
+        &part.id,
+        1,
+        100,
+        &rec_method,
+        "missing-store",
+        "",
+    )
+    .is_err());
     let recycle_id = service::create_recycle_order(
         &pool,
         &auth,
@@ -1402,24 +1435,72 @@ fn finance_recycle_customer_and_part_extensions() {
         &part.id,
         2,
         5000,
+        &rec_method,
+        &rec_store,
         "旧屏回收",
     )
     .unwrap();
     assert!(!recycle_id.is_empty());
     let recycles = service::list_recycle_orders(&pool, &auth).unwrap();
-    assert!(recycles.iter().any(|r| r.customer == "回收客户"
-        && r.quantity == 2
-        && r.price == 5000
-        && r.part_name == "回收屏幕"));
+    let rec = recycles
+        .iter()
+        .find(|r| r.id == recycle_id)
+        .expect("回收单应可查询");
+    assert_eq!(rec.customer, "回收客户");
+    assert_eq!(rec.phone, "13800001111");
+    assert_eq!(rec.part_sku, "REC-001");
+    assert_eq!(rec.quantity, 2);
+    assert_eq!(rec.price, 5000);
+    assert_eq!(rec.total(), 10000);
+    assert_eq!(rec.part_name, "回收屏幕");
+    assert_eq!(rec.status, "normal");
+    assert_eq!(rec.status_label(), "已入库");
+    assert_eq!(rec.method_name, rec_method_name);
+    assert_eq!(rec.store_name, rec_store_name);
     let part_after = service::list_parts(&pool, "REC-001").unwrap().remove(0);
     assert_eq!(part_after.qty, 4);
     let moves = service::list_stock_moves(&pool, &auth, None, "REC-001").unwrap();
-    assert!(moves
+    let in_move = moves
         .iter()
-        .any(|m| m.move_type == "IN_RECYCLE" && m.qty == 2));
+        .find(|m| m.move_type == "IN_RECYCLE" && m.qty == 2)
+        .expect("应有回收入库流水");
     assert!(moves
         .iter()
         .any(|m| m.move_type == "IN_OPENING" && m.qty == 2));
+    let expenses = service::list_income_expenses(&pool, &auth).unwrap();
+    assert!(expenses.iter().any(|e| e.kind == "expense"
+        && e.amount == 10000
+        && e.item_name == "回收支出"
+        && e.method_name == rec_method_name
+        && e.store_name == rec_store_name
+        && e.remarks.contains(&rec.recycle_no)
+        && e.remarks.contains("回收屏幕")));
+
+    // 撤销：库存、金额、平均成本、支出与流水全部冲回，单据保留标记为已撤销
+    assert!(service::void_recycle_order(&pool, &auth, &recycle_id, "  ").is_err());
+    service::void_recycle_order(&pool, &auth, &recycle_id, "录入有误").unwrap();
+    let rec_void = service::list_recycle_orders(&pool, &auth)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == recycle_id)
+        .unwrap();
+    assert_eq!(rec_void.status, "void");
+    assert!(rec_void.is_void());
+    assert_eq!(rec_void.status_label(), "已撤销");
+    assert!(!rec_void.reversed_at.is_empty());
+    assert_eq!(rec_void.reverse_reason, "录入有误");
+    assert!(service::void_recycle_order(&pool, &auth, &recycle_id, "再次撤销").is_err());
+    let part_reverted = service::list_parts(&pool, "REC-001").unwrap().remove(0);
+    assert_eq!(part_reverted.qty, 2);
+    assert_eq!(part_reverted.avg_cost, 1_500_000);
+    assert!(!service::list_income_expenses(&pool, &auth)
+        .unwrap()
+        .iter()
+        .any(|e| e.remarks.contains(&rec.recycle_no)));
+    let moves_after = service::list_stock_moves(&pool, &auth, None, "REC-001").unwrap();
+    assert!(moves_after.iter().any(|m| m.move_type == "REVERSE"
+        && m.qty == -2
+        && m.reversal_of == in_move.id));
 
     let cust = CustomerDraft {
         name: "回收客户".into(),
@@ -2144,5 +2225,124 @@ fn replace_consumed_part_updates_stock_and_cost() {
     assert_eq!(detail.parts_cost, 20000);
     assert_eq!(detail.usage_details[0].part_id.as_deref(), Some(part_b.as_str()));
     assert_eq!(service::list_parts(&pool, "REPL-002").unwrap()[0].qty, 1);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn demo_data_and_selective_clear_flow() {
+    let (pool, path) = test_pool();
+    let auth = admin(&pool);
+    assert_eq!(service::business_data_count(&pool).unwrap(), 0);
+
+    service::load_demo_data(&pool, &auth).unwrap();
+    assert!(service::business_data_count(&pool).unwrap() > 0);
+    assert_eq!(service::list_customers(&pool, "").unwrap().len(), 3);
+    assert_eq!(service::list_suppliers(&pool).unwrap().len(), 2);
+    assert_eq!(service::list_parts(&pool, "").unwrap().len(), 4);
+    assert_eq!(service::list_purchases(&pool, &auth).unwrap().len(), 1);
+    assert_eq!(service::list_sales(&pool, &auth).unwrap().len(), 1);
+    let repairs = service::list_repairs(&pool, &auth, "", None).unwrap();
+    assert_eq!(repairs.len(), 3);
+    assert_eq!(
+        repairs
+            .iter()
+            .filter(|r| r.status == RepairStatus::Done)
+            .count(),
+        1
+    );
+    assert_eq!(
+        repairs
+            .iter()
+            .filter(|r| r.status == RepairStatus::Ready)
+            .count(),
+        1
+    );
+    assert_eq!(
+        repairs
+            .iter()
+            .filter(|r| r.status == RepairStatus::Repairing)
+            .count(),
+        1
+    );
+    let recycles = service::list_recycle_orders(&pool, &auth).unwrap();
+    assert_eq!(recycles.len(), 1);
+    assert_eq!(recycles[0].total(), 6000);
+    assert_eq!(recycles[0].status, "normal");
+    let expenses = service::list_income_expenses(&pool, &auth).unwrap();
+    assert_eq!(expenses.len(), 3);
+    assert_eq!(expenses.iter().filter(|e| e.kind == "income").count(), 1);
+    assert_eq!(expenses.iter().filter(|e| e.kind == "expense").count(), 2);
+
+    // 已有业务数据时不能再次载入演示数据。
+    assert!(service::load_demo_data(&pool, &auth).is_err());
+
+    // 空范围会被拒绝。
+    assert!(service::clear_business_data(&pool, &auth, &ClearDataScope::default()).is_err());
+    // 单独清客户时存在业务引用，必须拒绝。
+    assert!(service::clear_business_data(
+        &pool,
+        &auth,
+        &ClearDataScope {
+            customers: true,
+            ..Default::default()
+        }
+    )
+    .is_err());
+    // 单独清库存时存在维修/采购引用，必须拒绝。
+    assert!(service::clear_business_data(
+        &pool,
+        &auth,
+        &ClearDataScope {
+            inventory: true,
+            ..Default::default()
+        }
+    )
+    .is_err());
+
+    // 只清回收单：回收单与对应的回收支出消失，其它数据全部保留。
+    let backup = service::clear_business_data(
+        &pool,
+        &auth,
+        &ClearDataScope {
+            recycles: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(path
+        .parent()
+        .unwrap()
+        .join("backups")
+        .join(&backup)
+        .exists());
+    assert!(service::list_recycle_orders(&pool, &auth).unwrap().is_empty());
+    assert_eq!(service::list_income_expenses(&pool, &auth).unwrap().len(), 2);
+    assert_eq!(service::list_repairs(&pool, &auth, "", None).unwrap().len(), 3);
+    assert_eq!(service::list_parts(&pool, "").unwrap().len(), 4);
+
+    // 再清收支流水：只影响手工收支，维修/销售/采购/库存均保持不变。
+    service::clear_business_data(
+        &pool,
+        &auth,
+        &ClearDataScope {
+            finance: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(service::list_income_expenses(&pool, &auth).unwrap().is_empty());
+    assert_eq!(service::list_purchases(&pool, &auth).unwrap().len(), 1);
+    assert_eq!(service::list_sales(&pool, &auth).unwrap().len(), 1);
+    assert_eq!(service::list_repairs(&pool, &auth, "", None).unwrap().len(), 3);
+    assert_eq!(service::list_parts(&pool, "").unwrap().len(), 4);
+
+    // 全选后业务数据归零，之后可以重新载入演示数据。
+    service::clear_business_data(&pool, &auth, &ClearDataScope::all()).unwrap();
+    assert_eq!(service::business_data_count(&pool).unwrap(), 0);
+    service::load_demo_data(&pool, &auth).unwrap();
+    assert_eq!(service::list_customers(&pool, "").unwrap().len(), 3);
+    assert_eq!(service::list_repairs(&pool, &auth, "", None).unwrap().len(), 3);
+    assert_eq!(service::list_income_expenses(&pool, &auth).unwrap().len(), 3);
+
     let _ = std::fs::remove_file(path);
 }

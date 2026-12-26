@@ -15,6 +15,8 @@ mod partner;
 mod inventory;
 mod account;
 mod base_hub;
+mod recycle;
+mod settings_data;
 
 impl App {
     // -----------------------------------------------------------------------
@@ -57,6 +59,14 @@ impl App {
             Some(self.supplier_delete_dialog(cx))
         } else if self.finance.show_expense {
             Some(self.expense_dialog(window, cx))
+        } else if self.finance.show_recycle_part_picker {
+            Some(self.recycle_part_picker_dialog(window, cx))
+        } else if self.finance.show_recycle_customer_picker {
+            Some(self.recycle_customer_picker_dialog(window, cx))
+        } else if self.finance.recycle_void.is_some() {
+            Some(self.recycle_void_dialog(window, cx))
+        } else if self.finance.recycle_detail_id.is_some() {
+            Some(self.recycle_detail_dialog(window, cx))
         } else if self.finance.show_recycle {
             Some(self.recycle_dialog(window, cx))
         } else if self.dictionary.show_dict_add {
@@ -77,6 +87,10 @@ impl App {
             Some(self.sale_detail_dialog(window, cx))
         } else if self.inventory.show_return_parts {
             Some(self.return_parts_dialog(window, cx))
+        } else if self.settings_ui.show_demo_seed {
+            Some(self.demo_seed_dialog(cx))
+        } else if self.settings_ui.show_clear_data {
+            Some(self.clear_data_dialog(cx))
         } else if self.settings_ui.show_user {
             Some(self.user_dialog(window, cx))
         } else if self.repair.detail_open && self.repair.detail.is_some() {
@@ -166,6 +180,10 @@ impl App {
                                 this.partner.customer_delete = None;
                                 this.finance.show_expense = false;
                                 this.finance.show_recycle = false;
+                                this.finance.show_recycle_part_picker = false;
+                                this.finance.show_recycle_customer_picker = false;
+                                this.finance.recycle_detail_id = None;
+                                this.finance.recycle_void = None;
                                 this.dictionary.show_dict_add = false;
                                 this.dictionary.dict_hub = None;
                                 this.dictionary.dict_edit_id = None;
@@ -179,6 +197,8 @@ impl App {
                                 this.sale.show_sale_detail = false;
                                 this.inventory.show_return_parts = false;
                                 this.settings_ui.show_user = false;
+                                this.settings_ui.show_demo_seed = false;
+                                this.settings_ui.show_clear_data = false;
                                 this.repair.detail_open = false;
                                 cx.notify();
                             })),

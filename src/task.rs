@@ -176,6 +176,13 @@ pub enum Task {
     Backup {
         auth: AuthContext,
     },
+    LoadDemoData {
+        auth: AuthContext,
+    },
+    ClearBusinessData {
+        auth: AuthContext,
+        scope: ClearDataScope,
+    },
     MigrateDataDir {
         auth: AuthContext,
         dir: String,
@@ -321,7 +328,14 @@ pub enum Task {
         part_id: String,
         qty: i64,
         price: Cents,
+        method_id: String,
+        store_id: String,
         remarks: String,
+    },
+    VoidRecycleOrder {
+        auth: AuthContext,
+        recycle_id: String,
+        reason: String,
     },
 }
 
@@ -348,6 +362,7 @@ pub enum ResultData {
     Dictionaries(Dictionaries),
     Expenses(Vec<IncomeExpenseRow>),
     Recycles(Vec<RecycleRow>),
+    DataReset(String),
     Text(String),
     Unit,
 }
@@ -569,10 +584,18 @@ fn handle(pool: &SqlitePool, task: Task) -> Result<ResultData> {
         }
         Task::Dashboard { auth } => ResultData::Dashboard(service::dashboard(pool, &auth)?),
         Task::Reports { auth } => ResultData::Reports(service::reports(pool, &auth)?),
-        Task::Backup { auth } => {
-            auth.require(Permission::Backup)?;
-            ResultData::Text(service::backup_now(pool)?)
-        }
+    Task::Backup { auth } => {
+        auth.require(Permission::Backup)?;
+        ResultData::Text(service::backup_now(pool)?)
+    }
+    Task::LoadDemoData { auth } => {
+        service::load_demo_data(pool, &auth)?;
+        ResultData::DataReset("测试数据已载入".into())
+    }
+    Task::ClearBusinessData { auth, scope } => {
+        let backup = service::clear_business_data(pool, &auth, &scope)?;
+        ResultData::DataReset(format!("所选数据已清空，已自动备份：{backup}"))
+    }
         Task::MigrateDataDir { auth, dir } => {
             ResultData::Text(service::migrate_data_dir(pool, &auth, &dir)?)
         }
@@ -749,6 +772,8 @@ fn handle(pool: &SqlitePool, task: Task) -> Result<ResultData> {
             part_id,
             qty,
             price,
+            method_id,
+            store_id,
             remarks,
         } => {
             service::create_recycle_order(
@@ -760,8 +785,18 @@ fn handle(pool: &SqlitePool, task: Task) -> Result<ResultData> {
                 &part_id,
                 qty,
                 price,
+                &method_id,
+                &store_id,
                 &remarks,
             )?;
+            ResultData::Unit
+        }
+        Task::VoidRecycleOrder {
+            auth,
+            recycle_id,
+            reason,
+        } => {
+            service::void_recycle_order(pool, &auth, &recycle_id, &reason)?;
             ResultData::Unit
         }
     };

@@ -322,7 +322,44 @@ impl App {
                 ResultData::Dictionaries(v) => self.dictionary.dicts = v,
                 ResultData::Expenses(v) => self.data.expenses = v,
                 ResultData::Recycles(v) => self.data.recycles = v,
-                ResultData::Text(s) => self.toast.success(format!("已完成: {s}")),
+            ResultData::DataReset(message) => {
+                // 大范围数据变更后，清掉可能指向已删除记录的临时表单/购物车状态。
+                self.settings_ui.show_demo_seed = false;
+                self.settings_ui.show_clear_data = false;
+                self.sale.sale_cart.clear();
+                self.sale.sale_customer_id.clear();
+                self.sale.show_sale_customer_picker = false;
+                self.sale.show_sale_detail = false;
+                self.purchase.purchase_lines.clear();
+                self.purchase.show_purchase = false;
+                self.purchase.show_purchase_picker = false;
+                self.purchase.show_purchase_detail = false;
+                self.repair.show_repair = false;
+                self.repair.show_repair_customer_picker = false;
+                self.repair.show_repair_device_picker = false;
+                self.repair.show_quote = false;
+                self.repair.show_quote_part_picker = false;
+                self.repair.show_quote_project_picker = false;
+                self.repair.show_consume = false;
+                self.repair.show_payment = false;
+                self.repair.detail_open = false;
+                self.inventory.show_part = false;
+                self.inventory.show_moves = false;
+                self.inventory.show_adjust = false;
+                self.inventory.show_stocktake = false;
+                self.partner.show_customer = false;
+                self.partner.show_supplier_form = false;
+                self.partner.show_supplier_picker = false;
+                self.finance.show_expense = false;
+                self.finance.show_recycle = false;
+                self.finance.show_recycle_part_picker = false;
+                self.finance.show_recycle_customer_picker = false;
+                self.finance.recycle_detail_id = None;
+                self.finance.recycle_void = None;
+                self.toast.success(message);
+                self.refresh();
+            }
+            ResultData::Text(s) => self.toast.success(format!("已完成: {s}")),
                 ResultData::Unit => {
                     self.toast.success("操作成功");
                     self.refresh();
