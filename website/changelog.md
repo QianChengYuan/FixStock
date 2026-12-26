@@ -1,13 +1,13 @@
 ---
 title: 更新日志
-description: FixStock 版本更新记录与正在开发的功能。
+description: FixStock 版本更新记录与发布说明。
 ---
 
 # 更新日志
 
-## 开发中 · master 分支
+## v1.2.0 · 2026-12-26
 
-> 以下内容已进入代码仓库主分支，正在等待下一个正式版本发布。
+[查看 Release](https://github.com/QianChengYuan/FixStock/releases/tag/v1.2.0)
 
 - **回收业务闭环完善**
   - 回收单补齐门店、付款方式、回收支出与库存流水关联
@@ -41,4 +41,3 @@ description: FixStock 版本更新记录与正在开发的功能。
 
 - 新增 GitHub Releases 在线检查与升级功能
 - 支持下载 `FixStock.exe`、校验 SHA-256、自动替换并重启
-
