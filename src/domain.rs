@@ -271,8 +271,9 @@ impl ChargeType {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum PaymentMethod {
+    #[default]
     Cash,
     Wechat,
     Alipay,
@@ -586,6 +587,10 @@ pub struct PurchaseRow {
     /// 列表中的配件明细摘要，例如「Apple 16 屏幕总成 ×2」或「A 等3项」。
     pub item_summary: String,
     pub created_at: String,
+    /// 已付货款（采购付款流水合计）。
+    pub paid_amount: Cents,
+    /// 未付货款（已入库/部分到货按实收金额减已付；草稿/取消为 0）。
+    pub unpaid_amount: Cents,
 }
 impl PurchaseRow {
     /// 列表展示金额：草稿用预计采购金额，已入库/部分到货用实收金额，已取消不计。
@@ -687,6 +692,33 @@ pub struct ReportData {
     pub sale_count: i64,
     pub tech_perf: Vec<TechPerf>,
     pub dead_stock: Vec<PartRow>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ShiftMethodLine {
+    pub method: String,
+    pub inflow: Cents,
+    pub refund: Cents,
+    pub count: i64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ShiftSummary {
+    pub id: String,
+    pub shift_no: String,
+    pub status: String,
+    pub opened_by: String,
+    pub opened_at: String,
+    pub opening_cash: Cents,
+    pub closed_by: String,
+    pub closed_at: String,
+    pub counted_cash: Cents,
+    pub note: String,
+    pub methods: Vec<ShiftMethodLine>,
+    pub total_inflow: Cents,
+    pub total_refund: Cents,
+    pub expected_cash: Cents,
+    pub cash_diff: Cents,
 }
 
 #[derive(Clone, Debug)]

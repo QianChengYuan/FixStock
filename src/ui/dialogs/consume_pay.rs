@@ -9,6 +9,15 @@ use gpui_kit::InteractiveElement;
 use crate::ui::*;
 use crate::ui::App;
 
+fn next_method(method: PaymentMethod) -> PaymentMethod {
+    match method {
+        PaymentMethod::Cash => PaymentMethod::Wechat,
+        PaymentMethod::Wechat => PaymentMethod::Alipay,
+        PaymentMethod::Alipay => PaymentMethod::Card,
+        PaymentMethod::Card => PaymentMethod::Cash,
+    }
+}
+
 impl App {
     pub(crate) fn consume_dialog(&mut self, window: &mut Window, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
         let p = Palette::new(self.dark);
@@ -300,7 +309,9 @@ impl App {
     pub(crate) fn payment_dialog(&mut self, window: &mut Window, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
         let p = Palette::new(self.dark);
         self.ensure_input("pay_amount", "0.00", "", false, window, cx);
+        self.ensure_input("pay_mix", "第二方式金额（可选）", "", false, window, cx);
         let method = self.repair.pay_method;
+        let method2 = self.repair.pay_method2;
         let id = self.repair.selected_repair.clone();
         let detail = self
             .repair.detail
@@ -376,7 +387,7 @@ impl App {
             );
         }
         body = body
-            .child(Label::new("金额（元）").text_size(px(TEXT_AUX)).text_color(p.muted))
+            .child(Label::new(if deposit_allowed || can_pay { "本次收款 · 第一方式金额（元）" } else { "退款金额（元）" }).text_size(px(TEXT_AUX)).text_color(p.muted))
             .child(div().w(px(240.)).child(self.input_el("pay_amount")))
             .child(Label::new("支付方式").text_size(px(TEXT_AUX)).text_color(p.muted))
             .child(cycle_button(&p, method.label(), cx.listener(move |this, _, _, cx| {
@@ -386,8 +397,36 @@ impl App {
                     PaymentMethod::Alipay => PaymentMethod::Card,
                     PaymentMethod::Card => PaymentMethod::Cash,
                 };
+                if this.repair.pay_method == this.repair.pay_method2 {
+                    this.repair.pay_method2 = match this.repair.pay_method {
+                        PaymentMethod::Cash => PaymentMethod::Wechat,
+                        _ => PaymentMethod::Cash,
+                    };
+                }
                 cx.notify();
             })));
+        if deposit_allowed || can_pay {
+            body = body
+                .child(
+                    Label::new(format!(
+                        "组合支付 · 第二方式（{}，留空则不分拆）",
+                        method2.label()
+                    ))
+                    .text_size(px(TEXT_MICRO))
+                    .text_color(p.muted),
+                )
+                .child(
+                    h_flex().w_full().gap(px(8.)).items_center()
+                        .child(div().w(px(240.)).child(self.input_el("pay_mix")))
+                        .child(cycle_button(&p, method2.label(), cx.listener(move |this, _, _, cx| {
+                            this.repair.pay_method2 = next_method(this.repair.pay_method2);
+                            if this.repair.pay_method2 == this.repair.pay_method {
+                                this.repair.pay_method2 = next_method(this.repair.pay_method2);
+                            }
+                            cx.notify();
+                        }))),
+                );
+        }
         if id.is_some() && !deposit_allowed && !can_pay && !can_refund {
             body = body.child(
                 Label::new("当前工单状态无需收款或退款")
@@ -428,8 +467,25 @@ impl App {
                                 return;
                             }
                             let method = this.repair.pay_method;
+                            let method2 = this.repair.pay_method2;
+                            let mix_text = this.text("pay_mix", cx);
+                            let mix = if mix_text.trim().is_empty() { 0 } else {
+                                match parse_money_cents(&mix_text) {
+                                    Some(v) if v >= 0 => v,
+                                    _ => { this.toast.error("第二方式金额格式不正确"); cx.notify(); return; }
+                                }
+                            };
+                            if mix > 0 && method2 == method {
+                                this.toast.error("组合支付需选择两种不同的支付方式");
+                                cx.notify();
+                                return;
+                            }
                             let rid = rid_deposit.clone();
-                            this.with_auth(|a| Task::AddDeposit { auth: a.clone(), id: rid, amount, method });
+                            if mix > 0 {
+                                this.with_auth(|a| Task::AddDepositMixed { auth: a.clone(), id: rid, payments: vec![(method, amount), (method2, mix)] });
+                            } else {
+                                this.with_auth(|a| Task::AddDeposit { auth: a.clone(), id: rid, amount, method });
+                            }
                             this.repair.show_payment = false;
                             this.reload_selected_detail(window, cx);
                             cx.notify();
@@ -480,8 +536,35 @@ impl App {
                                 return;
                             }
                             let method = this.repair.pay_method;
+                            let method2 = this.repair.pay_method2;
+                            let mix_text = this.text("pay_mix", cx);
+                            let mix = if mix_text.trim().is_empty() { 0 } else {
+                                match parse_money_cents(&mix_text) {
+                                    Some(v) if v >= 0 => v,
+                                    _ => { this.toast.error("第二方式金额格式不正确"); cx.notify(); return; }
+                                }
+                            };
+                            if mix > 0 && method2 == method {
+                                this.toast.error("组合支付需选择两种不同的支付方式");
+                                cx.notify();
+                                return;
+                            }
+                            if mix > due {
+                                this.toast.error("组合支付合计不能高于待收金额");
+                                cx.notify();
+                                return;
+                            }
+                            if amount > due {
+                                this.toast.error("收款金额不能高于待收金额");
+                                cx.notify();
+                                return;
+                            }
                             let rid = rid_pay.clone();
-                            this.with_auth(|a| Task::Pay { auth: a.clone(), id: rid, amount, method });
+                            if mix > 0 {
+                                this.with_auth(|a| Task::PayMixed { auth: a.clone(), id: rid, payments: vec![(method, amount), (method2, mix)] });
+                            } else {
+                                this.with_auth(|a| Task::Pay { auth: a.clone(), id: rid, amount, method });
+                            }
                             this.repair.show_payment = false;
                             this.reload_selected_detail(window, cx);
                             cx.notify();

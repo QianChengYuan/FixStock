@@ -18,7 +18,7 @@ cargo run
 
 ## 功能范围
 
-当前实现覆盖开发文档的核心闭环：客户/设备/配件档案、机型字典、移动加权平均库存、采购入库与退货、维修工单（报价/领料/退料/收款/退款/质保）、零售收银（混合支付/赊账/退货/作废）、权限、报表、备份与在线升级。
+当前实现覆盖开发文档的核心闭环：客户/设备/配件档案、机型字典、移动加权平均库存、采购入库/付款/退货与低库存补货、维修工单（报价折扣/质保免单/领料/退料/混合收款/退款/质保）、零售收银（组合支付/赊账/自动原路退款/作废）、收银班次与日结、回收单、单据打印与软件内轻量预览（A4 + 58/80mm 热敏小票）、权限、报表、备份与在线升级。
 
 ## 数据
 
@@ -30,11 +30,11 @@ cargo run
 
 - 设置页“软件更新”可检查最新 Release，下载 `FixStock.exe` 并校验 `.sha256` 后自动替换并重启。
 - 命令行诊断：`FixStock.exe --version`、`FixStock.exe --check-update`、`FixStock.exe --download-update <目录>`。
-- 发布新版本：修改 `Cargo.toml` 版本号并提交，打 tag（如 `v1.2.0`）并推送，GitHub Actions 会自动构建并发布 Release 附件 `FixStock.exe` 与 `FixStock.exe.sha256`。
+- 发布新版本：修改 `Cargo.toml` 版本号并提交，打 tag（如 `v1.3.0`）并推送，GitHub Actions 会自动构建并发布 Release 附件 `FixStock.exe` 与 `FixStock.exe.sha256`。
 
 ```bash
-git tag v1.2.0
-git push origin v1.2.0
+git tag v1.3.0
+git push origin v1.3.0
 ```
 
 界面基于 GPUI Kit 1.0（依赖自带配套的 GPUI 0.3 运行时），中文字体与输入法由系统平台渲染层处理。

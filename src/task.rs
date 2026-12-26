@@ -77,11 +77,21 @@ pub enum Task {
         amount: Cents,
         method: PaymentMethod,
     },
+    AddDepositMixed {
+        auth: AuthContext,
+        id: String,
+        payments: Vec<(PaymentMethod, Cents)>,
+    },
     Pay {
         auth: AuthContext,
         id: String,
         amount: Cents,
         method: PaymentMethod,
+    },
+    PayMixed {
+        auth: AuthContext,
+        id: String,
+        payments: Vec<(PaymentMethod, Cents)>,
     },
     Refund {
         auth: AuthContext,
@@ -127,17 +137,52 @@ pub enum Task {
         discount: Cents,
         customer_id: Option<String>,
     },
+    CreateSaleMixed {
+        auth: AuthContext,
+        items: Vec<SaleItem>,
+        payments: Vec<(PaymentMethod, Cents)>,
+        discount: Cents,
+        customer_id: Option<String>,
+    },
     RepayCredit {
         auth: AuthContext,
         id: String,
         amount: Cents,
         method: PaymentMethod,
     },
+    RepayCreditMixed {
+        auth: AuthContext,
+        id: String,
+        payments: Vec<(PaymentMethod, Cents)>,
+    },
     ReturnSale {
         auth: AuthContext,
         id: String,
         lines: Vec<(String, i64)>,
         method: PaymentMethod,
+    },
+    ReturnSaleAuto {
+        auth: AuthContext,
+        id: String,
+        lines: Vec<(String, i64)>,
+    },
+    ShiftCurrent,
+    OpenShift {
+        auth: AuthContext,
+        opening_cash: Cents,
+    },
+    CloseShift {
+        auth: AuthContext,
+        counted_cash: Cents,
+        note: String,
+    },
+    ShiftList,
+    PayPurchase {
+        auth: AuthContext,
+        order_id: String,
+        amount: Cents,
+        method: PaymentMethod,
+        note: String,
     },
     VoidSale {
         auth: AuthContext,
@@ -370,6 +415,9 @@ pub enum ResultData {
     Recycles(Vec<RecycleRow>),
     DataReset(String),
     PrintPreview(PrintReady),
+    Shift(Option<ShiftSummary>),
+    Shifts(Vec<ShiftSummary>),
+    ShiftClosed(ShiftSummary),
     Text(String),
     Unit,
 }
@@ -490,6 +538,14 @@ fn handle(pool: &SqlitePool, task: Task) -> Result<ResultData> {
             service::add_deposit(pool, &auth, &id, amount, method)?;
             ResultData::Unit
         }
+        Task::AddDepositMixed { auth, id, payments } => {
+            service::add_deposit_mixed(pool, &auth, &id, &payments)?;
+            ResultData::Unit
+        }
+        Task::PayMixed { auth, id, payments } => {
+            service::pay_repair_mixed(pool, &auth, &id, &payments)?;
+            ResultData::Unit
+        }
         Task::Pay {
             auth,
             id,
@@ -552,6 +608,14 @@ fn handle(pool: &SqlitePool, task: Task) -> Result<ResultData> {
             )?;
             ResultData::Unit
         }
+        Task::CreateSaleMixed { auth, items, payments, discount, customer_id } => {
+            service::create_sale_mixed(pool, &auth, &items, &payments, discount, customer_id.as_deref())?;
+            ResultData::Unit
+        }
+        Task::RepayCreditMixed { auth, id, payments } => {
+            service::repay_credit_mixed(pool, &auth, &id, &payments)?;
+            ResultData::Unit
+        }
         Task::RepayCredit {
             auth,
             id,
@@ -570,6 +634,23 @@ fn handle(pool: &SqlitePool, task: Task) -> Result<ResultData> {
             service::return_sale(pool, &auth, &id, &lines, method)?;
             ResultData::Unit
         }
+        Task::ReturnSaleAuto { auth, id, lines } => {
+            service::return_sale_auto(pool, &auth, &id, &lines)?;
+            ResultData::Unit
+        }
+        Task::ShiftCurrent => ResultData::Shift(service::current_shift(pool)?),
+        Task::OpenShift { auth, opening_cash } => {
+            service::open_shift(pool, &auth, opening_cash)?;
+            ResultData::Shift(service::current_shift(pool)?)
+        }
+        Task::CloseShift { auth, counted_cash, note } => {
+            ResultData::ShiftClosed(service::close_shift(pool, &auth, counted_cash, &note)?)
+        }
+        Task::ShiftList => ResultData::Shifts(service::list_shifts(pool)?),
+          Task::PayPurchase { auth, order_id, amount, method, note } => {
+              service::pay_purchase(pool, &auth, &order_id, amount, method, &note)?;
+              ResultData::Unit
+          }
         Task::VoidSale { auth, id } => {
             service::void_sale(pool, &auth, &id)?;
             ResultData::Unit

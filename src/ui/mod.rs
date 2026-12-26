@@ -243,7 +243,8 @@ pub struct App {
     settings_ui: SettingsUi,
     data: DataCache,
     inputs: HashMap<String, Entity<InputState>>,
-    print_preview: Option<PrintReady>,
+        print_preview: Option<PrintReady>,
+        shift: ShiftUi,
 }
 
 impl App {
@@ -269,7 +270,8 @@ impl App {
             settings_ui: SettingsUi::default(),
             data: DataCache::default(),
             inputs: HashMap::new(),
-            print_preview: None,
+                print_preview: None,
+                shift: ShiftUi::default(),
         };
         app.send(Task::LoadModels);
         app.send(Task::LoadSettings);
@@ -328,6 +330,16 @@ impl App {
                     self.toast.clear();
                     self.print_preview = Some(ready);
                 }
+                ResultData::Shift(v) => {
+                    self.shift.current = v;
+                    self.shift.closed = None;
+                }
+                ResultData::Shifts(v) => self.shift.history = v,
+                ResultData::ShiftClosed(v) => {
+                    self.shift.current = None;
+                    self.shift.closed = Some(v);
+                    self.toast.success("日结完成，已完成交班");
+                }
             ResultData::DataReset(message) => {
                 // 大范围数据变更后，清掉可能指向已删除记录的临时表单/购物车状态。
                 self.settings_ui.show_demo_seed = false;
@@ -340,6 +352,7 @@ impl App {
                 self.purchase.show_purchase = false;
                 self.purchase.show_purchase_picker = false;
                 self.purchase.show_purchase_detail = false;
+                self.purchase.show_purchase_pay = false;
                 self.repair.show_repair = false;
                 self.repair.show_repair_customer_picker = false;
                 self.repair.show_repair_device_picker = false;
@@ -382,6 +395,10 @@ impl App {
         self.send(Task::ListDictionaries);
         self.send(Task::LoadModels);
         self.send(Task::ListSuppliers);
+        if auth.can(Permission::Collect) {
+            self.send(Task::ShiftCurrent);
+            self.send(Task::ShiftList);
+        }
         if auth.can(Permission::ReportDay) {
             self.send(Task::Dashboard { auth: auth.clone() });
             self.send(Task::SaleList { auth: auth.clone() });

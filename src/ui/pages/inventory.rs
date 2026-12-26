@@ -232,11 +232,21 @@ impl App {
         let mut warn = v_flex().gap(px(6.));
         let low: Vec<_> = parts.iter().filter(|x| x.qty <= x.min_qty).take(5).collect();
         for part in &low {
+            let restock_id = part.id.clone();
             warn = warn.child(
                 h_flex()
                     .w_full()
                     .items_center()
                     .gap(px(8.))
+                    .cursor_pointer()
+                    .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                        let Some(part) = this.data.parts.iter().find(|x| x.id == restock_id).cloned() else {
+                            return;
+                        };
+                        this.open_purchase_dialog(window, cx);
+                        this.add_purchase_line(&part, window, cx);
+                        cx.notify();
+                    }))
                     .child(div().flex_shrink_0().w(px(6.)).h(px(6.)).rounded_full().bg(p.warning))
                     .child(
                         Label::new(part.name.clone())
@@ -250,6 +260,11 @@ impl App {
                         Label::new(format!("{} / {}", part.qty, part.min_qty))
                             .text_size(px(TEXT_MICRO))
                             .text_color(p.warning),
+                    )
+                    .child(
+                        Label::new("补货 →")
+                            .text_size(px(TEXT_MICRO))
+                            .text_color(p.primary),
                     ),
             );
         }

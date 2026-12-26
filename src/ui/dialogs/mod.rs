@@ -18,6 +18,7 @@ mod base_hub;
 mod recycle;
 mod settings_data;
 mod print_preview;
+mod shift;
 
 impl App {
     // -----------------------------------------------------------------------
@@ -28,6 +29,8 @@ impl App {
         let p = Palette::new(self.dark);
         let dialog = if self.print_preview.is_some() {
             Some(self.print_preview_dialog(cx))
+        } else if self.shift.show {
+            Some(self.shift_dialog(window, cx))
         } else if self.repair.show_repair_device_picker {
             Some(self.repair_device_picker_dialog(window, cx))
         } else if self.repair.show_repair_customer_picker {
@@ -84,6 +87,8 @@ impl App {
             Some(self.adjust_dialog(window, cx))
         } else if self.inventory.show_stocktake {
             Some(self.stocktake_dialog(window, cx))
+        } else if self.purchase.show_purchase_pay {
+            Some(self.purchase_pay_dialog(window, cx))
         } else if self.purchase.show_purchase_detail {
             Some(self.purchase_detail_dialog(window, cx))
         } else if self.sale.show_sale_detail {

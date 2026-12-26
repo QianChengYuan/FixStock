@@ -267,6 +267,105 @@ impl App {
             .into_any_element()
     }
 
+    pub(crate) fn open_purchase_pay(
+        &mut self,
+        order_id: String,
+        unpaid: Cents,
+        window: &mut Window,
+        cx: &mut gpui_kit::Context<Self>,
+    ) {
+        self.ensure_input("po_pay_amount", "本次付款金额（元）", "", false, window, cx);
+        self.ensure_input("po_pay_note", "付款备注（选填）", "", false, window, cx);
+        self.set_text("po_pay_amount", &format!("{:.2}", unpaid as f64 / 100.0), window, cx);
+        self.set_text("po_pay_note", "", window, cx);
+        self.purchase.purchase_pay_id = order_id;
+        self.purchase.purchase_pay_method = PaymentMethod::Cash;
+        self.purchase.show_purchase_pay = true;
+        cx.notify();
+    }
+
+    pub(crate) fn purchase_pay_dialog(&mut self, window: &mut Window, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
+        let p = Palette::new(self.dark);
+        self.ensure_input("po_pay_amount", "本次付款金额（元）", "", false, window, cx);
+        self.ensure_input("po_pay_note", "付款备注（选填）", "", false, window, cx);
+        let id = self.purchase.purchase_pay_id.clone();
+        let Some(order) = self.data.purchases.iter().find(|x| x.id == id).cloned() else {
+            return div().into_any_element();
+        };
+        let method = self.purchase.purchase_pay_method;
+        let body = v_flex().w_full().gap(px(10.))
+            .child(
+                Label::new(format!("采购单 {} · {}", order.order_no, order.supplier))
+                    .text_size(px(TEXT_BODY)).text_color(p.text),
+            )
+            .child(
+                Label::new(format!(
+                    "应付 {} · 已付 {} · 未付 {}",
+                    fmt_money(order.total),
+                    fmt_money(order.paid_amount),
+                    fmt_money(order.unpaid_amount)
+                ))
+                .text_size(px(TEXT_AUX)).text_color(p.muted),
+            )
+            .child(Label::new("本次付款金额（元）").text_size(px(TEXT_AUX)).text_color(p.muted))
+            .child(div().w(px(260.)).child(self.input_el("po_pay_amount")))
+            .child(Label::new("付款方式").text_size(px(TEXT_AUX)).text_color(p.muted))
+            .child(
+                Button::new("po-pay-method")
+                    .secondary()
+                    .label(method.label())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.purchase.purchase_pay_method = match this.purchase.purchase_pay_method {
+                            PaymentMethod::Cash => PaymentMethod::Wechat,
+                            PaymentMethod::Wechat => PaymentMethod::Alipay,
+                            PaymentMethod::Alipay => PaymentMethod::Card,
+                            PaymentMethod::Card => PaymentMethod::Cash,
+                        };
+                        cx.notify();
+                    })),
+            )
+            .child(Label::new("付款备注（选填）").text_size(px(TEXT_AUX)).text_color(p.muted))
+            .child(div().w_full().child(self.input_el("po_pay_note")));
+        let order_id = order.id.clone();
+        let unpaid = order.unpaid_amount;
+        let footer = h_flex().w_full().justify_end().gap(px(8.))
+            .child(
+                Button::new("po-pay-cancel").secondary().label("取消").on_click(cx.listener(|this, _, _, cx| {
+                    this.purchase.show_purchase_pay = false;
+                    cx.notify();
+                })),
+            )
+            .child(
+                Button::new("po-pay-confirm").primary().label("确认付款").on_click(cx.listener(move |this, _, window, cx| {
+                    let Some(amount) = parse_money_cents(&this.text("po_pay_amount", cx)) else {
+                        this.toast.error("付款金额格式不正确");
+                        cx.notify();
+                        return;
+                    };
+                    if amount <= 0 {
+                        this.toast.error("付款金额必须大于 0");
+                        cx.notify();
+                        return;
+                    }
+                    if unpaid > 0 && amount > unpaid {
+                        this.toast.error(format!("付款金额不能超过未付金额 {}", fmt_money(unpaid)));
+                        cx.notify();
+                        return;
+                    }
+                    let method = this.purchase.purchase_pay_method;
+                    let note = this.text("po_pay_note", cx);
+                    let oid = order_id.clone();
+                    this.with_auth(|a| Task::PayPurchase { auth: a.clone(), order_id: oid, amount, method, note });
+                    this.purchase.show_purchase_pay = false;
+                    this.set_text("po_pay_amount", "", window, cx);
+                    this.set_text("po_pay_note", "", window, cx);
+                    cx.notify();
+                })),
+            );
+        self.modal_frame(cx, "登记采购付款", "按采购单记录付款流水，已入库/部分到货订单可付款", body, footer)
+            .into_any_element()
+    }
+
     pub(crate) fn purchase_detail_dialog(&mut self, window: &mut Window, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
         let p = Palette::new(self.dark);
         let Some(d) = self.purchase.purchase_detail.clone() else {
@@ -316,6 +415,33 @@ impl App {
         let po_id = d.id.clone();
         let items = d.items.clone();
         let status = d.status.clone();
+        let (paid_amount, unpaid_amount) = self
+            .data
+            .purchases
+            .iter()
+            .find(|x| x.id == d.id)
+            .map(|x| (x.paid_amount, x.unpaid_amount))
+            .unwrap_or((0, 0));
+        let can_collect = self.session.auth.as_ref().map_or(false, |a| a.can(Permission::Collect));
+        if status == "received" || status == "partial" {
+            body = body.child(
+                h_flex()
+                    .w_full()
+                    .gap(px(12.))
+                    .items_center()
+                    .child(Label::new(format!("应付 {}", fmt_money(d.total))).text_size(px(TEXT_AUX)).text_color(p.muted))
+                    .child(Label::new(format!("已付 {}", fmt_money(paid_amount))).text_size(px(TEXT_AUX)).text_color(p.success))
+                    .child(
+                        Label::new(if unpaid_amount > 0 {
+                            format!("未付 {}", fmt_money(unpaid_amount))
+                        } else {
+                            "已付清".to_string()
+                        })
+                        .text_size(px(TEXT_AUX))
+                        .text_color(if unpaid_amount > 0 { p.warning } else { p.success }),
+                    ),
+            );
+        }
         let footer = h_flex()
             .w_full()
             .justify_end()
@@ -330,6 +456,18 @@ impl App {
                     })),
             );
         let mut footer = footer;
+        if (status == "received" || status == "partial") && unpaid_amount > 0 && can_collect {
+            let pay_id = po_id.clone();
+            footer = footer.child(
+                Button::new("po-pay")
+                    .secondary()
+                    .label("登记付款")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let id = pay_id.clone();
+                        this.open_purchase_pay(id, unpaid_amount, window, cx);
+                    })),
+            );
+        }
         if status == "draft" {
             let id_c = po_id.clone();
             footer = footer.child(
@@ -472,21 +610,29 @@ impl App {
             }
         }
         let method = self.repair.pay_method;
-        body = body.child(
-            h_flex()
-                .items_center()
-                .gap(px(8.))
-                .child(Label::new("收退款方式").text_size(px(TEXT_AUX)).text_color(p.muted))
-                .child(cycle_button(&p, method.label().to_string(), cx.listener(move |this, _, _, cx| {
-                    this.repair.pay_method = match this.repair.pay_method {
-                        PaymentMethod::Cash => PaymentMethod::Wechat,
-                        PaymentMethod::Wechat => PaymentMethod::Alipay,
-                        PaymentMethod::Alipay => PaymentMethod::Card,
-                        PaymentMethod::Card => PaymentMethod::Cash,
-                    };
-                    cx.notify();
-                }))),
-        );
+        if d.status == "credit" {
+            body = body.child(
+                h_flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(Label::new("收付款方式").text_size(px(TEXT_AUX)).text_color(p.muted))
+                    .child(cycle_button(&p, method.label().to_string(), cx.listener(move |this, _, _, cx| {
+                        this.repair.pay_method = match this.repair.pay_method {
+                            PaymentMethod::Cash => PaymentMethod::Wechat,
+                            PaymentMethod::Wechat => PaymentMethod::Alipay,
+                            PaymentMethod::Alipay => PaymentMethod::Card,
+                            PaymentMethod::Card => PaymentMethod::Cash,
+                        };
+                        cx.notify();
+                    }))),
+            );
+        } else if d.paid > 0 {
+            body = body.child(
+                Label::new("退货时按原支付方式自动原路退款，无需选择退款方式。")
+                    .text_size(px(TEXT_MICRO))
+                    .text_color(p.muted),
+            );
+        }
         let sid = d.id.clone();
         let items = d.items.clone();
         let status = d.status.clone();
@@ -576,8 +722,7 @@ impl App {
                             this.toast.error("请填写本次退货数量");
                         } else {
                             let id = id_ret.clone();
-                            let method = this.repair.pay_method;
-                            this.with_auth(|a| Task::ReturnSale { auth: a.clone(), id, lines, method });
+                            this.with_auth(|a| Task::ReturnSaleAuto { auth: a.clone(), id, lines });
                             this.sale.show_sale_detail = false;
                         }
                         cx.notify();

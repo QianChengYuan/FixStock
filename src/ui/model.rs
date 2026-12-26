@@ -32,6 +32,7 @@ pub(crate) const FIELDS: &[(&str, &str, &str, bool)] = &[
     ("part_kw", "名称 / 编码 / 机型 / 品牌", "", false),
     ("sale_kw", "扫码 / 搜索配件", "", false),
     ("sale_paid", "实收金额（默认全额）", "", false),
+    ("sale_mix", "第二方式金额（元）", "", false),
     ("discount", "0.00", "", false),
     ("part_sku", "保存后自动生成", "", false),
     ("part_barcode", "条形码（手动输入或点击生成）", "", false),

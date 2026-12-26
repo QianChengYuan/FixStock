@@ -18,7 +18,7 @@ impl App {
 
         // 搜索、优惠减免、实收金额输入变化时实时刷新列表与金额
         if self.sale.sale_subs.is_empty() {
-            for key in ["sale_kw", "discount", "sale_paid"] {
+            for key in ["sale_kw", "discount", "sale_paid", "sale_mix"] {
                 if let Some(state) = self.inputs.get(key).cloned() {
                     let sub = cx.subscribe(&state, |_this: &mut App, _, event: &InputEvent, cx| {
                         if matches!(event, InputEvent::Change) {
@@ -36,6 +36,24 @@ impl App {
             .gap(px(8.))
             .child(page_title(&p, "销售开单", "选配件 · 核库存 · 收款开单"))
             .child(div().flex_1())
+            .child(
+                Button::new("open-shift")
+                    .secondary()
+                    .label(if self.shift.current.is_some() { "交接班 / 日结" } else { "开班" })
+                    .on_click(cx.listener(|this: &mut App, _, window, cx| {
+                        this.shift.show = true;
+                        this.shift.closed = None;
+                        this.ensure_input("shift_open_cash", "0.00", "0.00", false, window, cx);
+                        this.ensure_input("shift_counted", "0.00", "0.00", false, window, cx);
+                        this.ensure_input("shift_note", "交接备注（至少 2 个字）", "", false, window, cx);
+                        this.set_text("shift_open_cash", "0.00", window, cx);
+                        this.set_text("shift_counted", "0.00", window, cx);
+                        this.set_text("shift_note", "", window, cx);
+                        this.send(Task::ShiftCurrent);
+                        this.send(Task::ShiftList);
+                        cx.notify();
+                    })),
+            )
             .child(
                 Label::new(format!("累计零售单 {} 笔", self.data.reports.sale_count))
                     .text_size(px(TEXT_AUX))
@@ -475,17 +493,27 @@ impl App {
         let discount_too_large = discount > subtotal;
         let payable = (subtotal - discount).max(0);
 
+        let mix_text = self.text("sale_mix", cx);
+        let mix_trim = mix_text.trim().to_string();
+        let mix_parsed: Option<i64> = if !self.sale.sale_split || mix_trim.is_empty() {
+            Some(if self.sale.sale_split { 0 } else { 0 })
+        } else {
+            parse_money_cents(&mix_trim).filter(|v| *v >= 0)
+        };
+        let mix_valid = mix_parsed.is_some();
+        let mix = mix_parsed.unwrap_or(0);
         let paid_text = self.text("sale_paid", cx);
         let paid_trim = paid_text.trim().to_string();
         let paid_parsed: Option<i64> = if paid_trim.is_empty() {
-            Some(payable)
+            Some(if self.sale.sale_split { (payable - mix).max(0) } else { payable })
         } else {
             parse_money_cents(&paid_trim).filter(|v| *v >= 0)
         };
         let paid_valid = paid_parsed.is_some();
         let paid = paid_parsed.unwrap_or(0);
-        let over_paid = paid > payable;
-        let debt = (payable - paid).max(0);
+        let total_paid = paid + mix;
+        let over_paid = total_paid > payable;
+        let debt = (payable - total_paid).max(0);
 
         let customer = self
             .data.customers
@@ -601,6 +629,9 @@ impl App {
                     .border_color(if active { p.primary } else { p.border })
                     .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |this, _, _, cx| {
                         this.sale.sale_method = m;
+                        if this.sale.sale_method2 == m {
+                            this.sale.sale_method2 = if m == PaymentMethod::Wechat { PaymentMethod::Alipay } else { PaymentMethod::Wechat };
+                        }
                         cx.notify();
                     }))
                     .child(Label::new(method.label()).text_size(px(TEXT_AUX)).text_color(if active { p.primary } else { p.muted })),
@@ -674,15 +705,15 @@ impl App {
                         })),
                 ),
         );
-        if !paid_valid {
+        if !paid_valid || !mix_valid {
             settle = settle.child(
-                Label::new("实收金额格式不正确，请输入非负金额")
+                Label::new("收款金额格式不正确，请输入非负金额")
                     .text_size(px(TEXT_MICRO))
                     .text_color(p.danger),
             );
         } else if over_paid {
             settle = settle.child(
-                Label::new(format!("实收高于应收 {}", fmt_money(paid - payable)))
+                Label::new(format!("实收合计高于应收 {}", fmt_money(total_paid - payable)))
                     .text_size(px(TEXT_MICRO))
                     .text_color(p.danger),
             );
@@ -691,7 +722,7 @@ impl App {
                 Label::new(format!(
                     "赊账金额 {}（{}）",
                     fmt_money(debt),
-                    if paid > 0 { "部分收款" } else { "全额赊账" }
+                    if total_paid > 0 { "部分收款" } else { "全额赊账" }
                 ))
                 .text_size(px(TEXT_MICRO))
                 .text_color(p.warning),
@@ -705,12 +736,49 @@ impl App {
             }
         } else {
             settle = settle.child(
-                Label::new("已全额收款").text_size(px(TEXT_MICRO)).text_color(p.success),
+                Label::new(if self.sale.sale_split { format!("已全额收款：{} {} + {} {}", fmt_money(paid), self.sale.sale_method.label(), fmt_money(mix), self.sale.sale_method2.label()) } else { "已全额收款".to_string() }).text_size(px(TEXT_MICRO)).text_color(p.success),
             );
         }
         settle = settle
             .child(Label::new("支付方式").text_size(px(TEXT_MICRO)).text_color(p.muted))
-            .child(method_row)
+            .child(method_row);
+        if self.sale.sale_split {
+            let mut second_row = h_flex().gap(px(6.)).flex_wrap();
+            for m in methods {
+                if m == self.sale.sale_method { continue; }
+                let active = self.sale.sale_method2 == m;
+                second_row = second_row.child(
+                    div().px(px(10.)).py(px(6.)).rounded(px(8.)).cursor_pointer()
+                        .bg(if active { p.soft } else { p.surface }).border_1()
+                        .border_color(if active { p.primary } else { p.border })
+                        .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                            this.sale.sale_method2 = m;
+                            cx.notify();
+                        }))
+                        .child(Label::new(m.label()).text_size(px(TEXT_AUX)).text_color(if active { p.primary } else { p.muted })),
+                );
+            }
+            settle = settle
+                .child(Label::new(format!("组合支付 · 第二方式（{}）", self.sale.sale_method2.label())).text_size(px(TEXT_MICRO)).text_color(p.muted))
+                .child(second_row)
+                .child(Label::new(format!("{} 收 {} · {} 收 {}", self.sale.sale_method.label(), fmt_money(paid), self.sale.sale_method2.label(), fmt_money(mix))).text_size(px(TEXT_MICRO)).text_color(p.muted));
+        }
+        settle = settle
+            .child(
+                Button::new("sale-split-toggle")
+                    .ghost()
+                    .small()
+                    .label(if self.sale.sale_split { "取消组合支付" } else { "+ 组合支付（两种方式）" })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.sale.sale_split = !this.sale.sale_split;
+                        if !this.sale.sale_split { this.set_text("sale_mix", "", window, cx); }
+                        else if this.sale.sale_method2 == this.sale.sale_method {
+                            this.sale.sale_method2 = if this.sale.sale_method == PaymentMethod::Wechat { PaymentMethod::Alipay } else { PaymentMethod::Wechat };
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(if self.sale.sale_split { div().w_full().child(self.input_el("sale_mix")).into_any_element() } else { div().into_any_element() })
             .child(
                 Button::new("confirm-sale")
                     .primary()
@@ -778,9 +846,17 @@ impl App {
                             return;
                         }
                         let payable = (subtotal - discount).max(0);
+                        let split = this.sale.sale_split;
+                        let mix_text = this.text("sale_mix", cx);
+                        let mix = if split && !mix_text.trim().is_empty() {
+                            match parse_money_cents(&mix_text) {
+                                Some(v) if v >= 0 => v,
+                                _ => { this.toast.error("第二方式金额格式不正确，请输入非负金额"); cx.notify(); return; }
+                            }
+                        } else { 0 };
                         let paid_text = this.text("sale_paid", cx);
                         let paid = if paid_text.trim().is_empty() {
-                            payable
+                            if split { (payable - mix).max(0) } else { payable }
                         } else {
                             match parse_money_cents(&paid_text) {
                                 Some(v) if v >= 0 => v,
@@ -791,8 +867,8 @@ impl App {
                                 }
                             }
                         };
-                        if paid > payable {
-                            this.toast.error("实收金额不能高于应收金额");
+                        if paid + mix > payable {
+                            this.toast.error("实收合计不能高于应收金额");
                             cx.notify();
                             return;
                         }
@@ -800,22 +876,30 @@ impl App {
                             return;
                         };
                         let method = this.sale.sale_method;
+                        let method2 = this.sale.sale_method2;
+                        if split && method2 == method {
+                            this.toast.error("组合支付需选择两种不同的支付方式");
+                            cx.notify();
+                            return;
+                        }
                         let customer_id = if this.sale.sale_customer_id.is_empty() {
                             None
                         } else {
                             Some(this.sale.sale_customer_id.clone())
                         };
-                        this.send(Task::CreateSale {
-                            auth,
-                            items,
-                            method,
-                            paid,
-                            discount,
-                            customer_id,
-                        });
+                        if split && mix > 0 {
+                            let mut payments = Vec::new();
+                            if paid > 0 { payments.push((method, paid)); }
+                            payments.push((method2, mix));
+                            this.send(Task::CreateSaleMixed { auth, items, payments, discount, customer_id });
+                        } else {
+                            this.send(Task::CreateSale { auth, items, method, paid, discount, customer_id });
+                        }
                         this.sale.sale_cart.clear();
                         this.set_text("discount", "", window, cx);
                         this.set_text("sale_paid", "", window, cx);
+                        this.set_text("sale_mix", "", window, cx);
+                        this.sale.sale_split = false;
                         this.set_text("sale_kw", "", window, cx);
                         this.sale.sale_customer_id.clear();
                         cx.notify();

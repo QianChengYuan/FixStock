@@ -233,7 +233,9 @@ impl App {
         prefill: &str,
     ) {
         self.ensure_input("pay_amount", "0.00", "", false, window, cx);
+        self.ensure_input("pay_mix", "第二方式金额（可选）", "", false, window, cx);
         self.set_text("pay_amount", prefill, window, cx);
+        self.set_text("pay_mix", "", window, cx);
         self.repair.show_payment = true;
         cx.notify();
     }

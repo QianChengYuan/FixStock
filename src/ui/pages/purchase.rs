@@ -65,7 +65,7 @@ impl App {
         table = table.child(table_header(
             &p,
             &["采购单号", "供应商", "配件明细", "数量", "采购金额", "下单日期", "到货状态", "操作"],
-            &[84., 0., 0., 40., 82., 88., 76., 48.],
+            &[84., 0., 0., 40., 100., 84., 76., 48.],
         ));
         let mut shown = 0usize;
         for po in orders.iter().filter(|x| match self.purchase.purchase_tab {
@@ -84,8 +84,32 @@ impl App {
                 text_cell(&p, po.supplier.clone(), 0., p.text),
                 text_cell(&p, po.item_summary.clone(), 0., p.text),
                 text_cell(&p, qty, 40., p.text),
-                text_cell(&p, fmt_money(po.display_total()), 82., p.text),
-                text_cell(&p, po.created_at.chars().take(10).collect(), 88., p.muted),
+                div()
+                    .w(px(100.))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .child(Label::new(fmt_money(po.display_total())).text_size(px(TEXT_AUX)).text_color(p.text))
+                    .child(
+                        Label::new(if matches!(po.status.as_str(), "received" | "partial") {
+                            if po.unpaid_amount > 0 {
+                                format!("未付 {}", fmt_money(po.unpaid_amount))
+                            } else {
+                                "已付清".to_string()
+                            }
+                        } else {
+                            String::new()
+                        })
+                        .text_size(px(TEXT_MICRO))
+                        .text_color(if po.status == "received" || po.status == "partial" {
+                            if po.unpaid_amount > 0 { p.warning } else { p.success }
+                        } else {
+                            p.muted
+                        }),
+                    )
+                    .into_any_element(),
+                text_cell(&p, po.created_at.chars().take(10).collect(), 84., p.muted),
                 pill_cell(&p, label, 76., p.text_tone(&po.status)),
                 div().w(px(48.)).flex_shrink_0().child(
                     Button::new(format!("view-po-{}", po.id))

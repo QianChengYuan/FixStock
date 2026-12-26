@@ -116,6 +116,7 @@ pub(crate) struct RepairUi {
     pub(crate) consume_charge: ChargeType,
     pub(crate) consume_edit: Option<ConsumeEdit>,
     pub(crate) pay_method: PaymentMethod,
+    pub(crate) pay_method2: PaymentMethod,
 }
 
 impl Default for RepairUi {
@@ -152,6 +153,7 @@ impl Default for RepairUi {
             consume_charge: ChargeType::Normal,
             consume_edit: None,
             pay_method: PaymentMethod::Cash,
+            pay_method2: PaymentMethod::Wechat,
         }
     }
 }
@@ -189,6 +191,9 @@ pub(crate) struct PurchaseUi {
     pub(crate) pur_pick_sub: Option<Subscription>,
     pub(crate) purchase_detail: Option<PurchaseDetail>,
     pub(crate) show_purchase_detail: bool,
+    pub(crate) show_purchase_pay: bool,
+    pub(crate) purchase_pay_id: String,
+    pub(crate) purchase_pay_method: PaymentMethod,
 }
 
 /// 销售管理相关状态
@@ -202,6 +207,8 @@ pub(crate) struct SaleUi {
     pub(crate) sale_cust_pick_sub: Option<Subscription>,
     pub(crate) sale_detail: Option<SaleDetail>,
     pub(crate) show_sale_detail: bool,
+    pub(crate) sale_split: bool,
+    pub(crate) sale_method2: PaymentMethod,
 }
 
 impl Default for SaleUi {
@@ -216,6 +223,8 @@ impl Default for SaleUi {
             sale_cust_pick_sub: None,
             sale_detail: None,
             show_sale_detail: false,
+            sale_split: false,
+            sale_method2: PaymentMethod::Alipay,
         }
     }
 }
@@ -258,6 +267,14 @@ pub(crate) struct FinanceUi {
     pub(crate) recycle_kw_sub: Option<Subscription>,
     pub(crate) recycle_qty_sub: Option<Subscription>,
     pub(crate) recycle_price_sub: Option<Subscription>,
+}
+
+#[derive(Default)]
+pub(crate) struct ShiftUi {
+    pub(crate) show: bool,
+    pub(crate) current: Option<ShiftSummary>,
+    pub(crate) history: Vec<ShiftSummary>,
+    pub(crate) closed: Option<ShiftSummary>,
 }
 
 /// 基础资料首页的分类入口；点击后在对话框内完成该类资料的管理。

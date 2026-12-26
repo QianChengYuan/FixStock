@@ -15,11 +15,40 @@ fn add_payment(
     operator: &str,
     note: &str,
 ) -> Result<()> {
+    let shift_id: Option<String> = tx
+        .query_row(
+            "SELECT id FROM cashier_shifts WHERE status='open' ORDER BY opened_at DESC, id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
     tx.execute(
-        "INSERT INTO payments(id,ref_type,ref_id,kind,method,amount,operator,note,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-        params![new_id(), ref_type, ref_id, kind, method.as_str(), amount, operator, note, now_str()],
+        "INSERT INTO payments(id,ref_type,ref_id,kind,method,amount,operator,note,created_at,shift_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        params![new_id(), ref_type, ref_id, kind, method.as_str(), amount, operator, note, now_str(), shift_id],
     )?;
     Ok(())
+}
+
+fn validate_tenders(payments: &[(PaymentMethod, Cents)]) -> Result<Cents> {
+    let mut total = 0i64;
+    for (_, amount) in payments {
+        ensure(*amount >= 0, "支付金额不能为负")?;
+        total = total.checked_add(*amount).ok_or_else(|| AppError::msg("支付金额过大"))?;
+    }
+    Ok(total)
+}
+
+fn tender_text(payments: &[(PaymentMethod, Cents)]) -> String {
+    let parts: Vec<String> = payments
+        .iter()
+        .filter(|(_, amount)| *amount > 0)
+        .map(|(method, amount)| format!("{}{}", method.label(), amount_to_yuan(*amount)))
+        .collect();
+    if parts.is_empty() { "未收款".into() } else { parts.join(" + ") }
+}
+
+fn amount_to_yuan(cents: Cents) -> String {
+    format!("{:.2}", cents as f64 / 100.0)
 }
 
 fn setting_get(conn: &rusqlite::Connection, key: &str, default: &str) -> String {
@@ -128,6 +157,99 @@ pub fn change_password(
     repo::audit(&tx, &auth.user_id, "change_password", "users", &auth.user_id, "")?;
     tx.commit()?;
     Ok(())
+}
+
+// ───────────────────────── 收银交接班 / 日结 ─────────────────────────
+
+fn shift_summary(conn: &rusqlite::Connection, id: &str) -> Result<ShiftSummary> {
+    let mut s = ShiftSummary::default();
+    let row = conn.query_row(
+        "SELECT s.id,s.shift_no,s.status,s.opened_at,s.opening_cash,s.closed_at,s.counted_cash,COALESCE(s.note,''),
+                COALESCE(ou.display_name,ou.username,''),COALESCE(cu.display_name,cu.username,'')
+         FROM cashier_shifts s LEFT JOIN users ou ON ou.id=s.opened_by LEFT JOIN users cu ON cu.id=s.closed_by
+         WHERE s.id=?1",
+        [id],
+        |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Cents>(4)?,r.get::<_,Option<String>>(5)?,r.get::<_,Cents>(6)?,r.get::<_,String>(7)?,r.get::<_,String>(8)?,r.get::<_,String>(9)?)),
+    )?;
+    s.id=row.0; s.shift_no=row.1; s.status=row.2; s.opened_at=row.3; s.opening_cash=row.4;
+    s.closed_at=row.5.unwrap_or_default(); s.counted_cash=row.6; s.note=row.7; s.opened_by=row.8; s.closed_by=row.9;
+    let mut stmt = conn.prepare(
+        "SELECT method,kind,COALESCE(SUM(amount),0),COUNT(*) FROM payments WHERE shift_id=?1 GROUP BY method,kind ORDER BY method,kind",
+    )?;
+    let rows = stmt.query_map([id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Cents>(2)?,r.get::<_,i64>(3)?)))?;
+    for row in rows {
+        let (method,kind,amount,count) = row?;
+        let line = if let Some(x)=s.methods.iter_mut().find(|x| x.method==method) { x } else {
+            s.methods.push(ShiftMethodLine{method:method.clone(),..Default::default()});
+            s.methods.last_mut().unwrap()
+        };
+        if kind == "refund" { line.refund += amount; s.total_refund += amount; }
+        else { line.inflow += amount; s.total_inflow += amount; }
+        line.count += count;
+    }
+    s.expected_cash = s.opening_cash + s.methods.iter().filter(|x| x.method=="cash").map(|x| x.inflow-x.refund).sum::<Cents>();
+    s.cash_diff = if s.status=="closed" { s.counted_cash - s.expected_cash } else { 0 };
+    Ok(s)
+}
+
+pub fn current_shift(pool: &SqlitePool) -> Result<Option<ShiftSummary>> {
+    let conn=pool.get()?;
+    let id: Option<String>=conn.query_row("SELECT id FROM cashier_shifts WHERE status='open' ORDER BY opened_at DESC,id DESC LIMIT 1",[],|r|r.get(0)).optional()?;
+    match id { Some(id)=>Ok(Some(shift_summary(&conn,&id)?)), None=>Ok(None) }
+}
+
+pub fn latest_closed_shift(pool: &SqlitePool) -> Result<Option<ShiftSummary>> {
+    let conn=pool.get()?;
+    let id: Option<String>=conn.query_row("SELECT id FROM cashier_shifts WHERE status='closed' ORDER BY closed_at DESC,id DESC LIMIT 1",[],|r|r.get(0)).optional()?;
+    match id { Some(id)=>Ok(Some(shift_summary(&conn,&id)?)), None=>Ok(None) }
+}
+
+pub fn open_shift(pool: &SqlitePool, auth: &AuthContext, opening_cash: Cents) -> Result<String> {
+    auth.require(Permission::Collect)?;
+    ensure(opening_cash>=0,"备用金不能为负")?;
+    let mut conn=pool.get()?; let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let open:i64=tx.query_row("SELECT COUNT(*) FROM cashier_shifts WHERE status='open'",[],|r|r.get(0))?;
+    ensure(open==0,"已有未交接的班次，请先日结")?;
+    let no=repo::next_no(&tx,"shift")?; let id=new_id();
+    tx.execute("INSERT INTO cashier_shifts(id,shift_no,status,opened_by,opened_at,opening_cash) VALUES(?1,?2,'open',?3,?4,?5)",params![id,no,auth.user_id,now_str(),opening_cash])?;
+    repo::audit(&tx,&auth.user_id,"open_shift","cashier_shifts",&id,&format!("开班 {}，备用金 {} 分",no,opening_cash))?;
+    tx.commit()?; Ok(id)
+}
+
+pub fn close_shift(pool: &SqlitePool, auth: &AuthContext, counted_cash: Cents, note: &str) -> Result<ShiftSummary> {
+    auth.require(Permission::Collect)?;
+    ensure(counted_cash>=0,"实点现金不能为负")?;
+    let mut conn=pool.get()?; let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let id:String=tx.query_row("SELECT id FROM cashier_shifts WHERE status='open' ORDER BY opened_at DESC,id DESC LIMIT 1",[],|r|r.get(0)).optional()?.ok_or_else(||AppError::msg("当前没有进行中的班次"))?;
+    let s=shift_summary(&tx,&id)?; let note=note.trim();
+    ensure(note.chars().count()>=2,"请输入交接备注（至少 2 个字）")?;
+    tx.execute("UPDATE cashier_shifts SET status='closed',closed_by=?2,closed_at=?3,counted_cash=?4,note=?5 WHERE id=?1",params![id,auth.user_id,now_str(),counted_cash,note])?;
+    repo::audit(&tx,&auth.user_id,"close_shift","cashier_shifts",&id,&format!("日结 {}：收款 {} 分，退款 {} 分，系统应存现金 {} 分，实点 {} 分，差异 {} 分；{}",s.shift_no,s.total_inflow,s.total_refund,s.expected_cash,counted_cash,counted_cash-s.expected_cash,note))?;
+    tx.commit()?;
+    let conn=pool.get()?; shift_summary(&conn,&id)
+}
+
+pub fn list_shifts(pool: &SqlitePool) -> Result<Vec<ShiftSummary>> {
+    let conn=pool.get()?;
+    let mut st=conn.prepare("SELECT id FROM cashier_shifts ORDER BY opened_at DESC LIMIT 60")?;
+    let ids=st.query_map([],|r|r.get::<_,String>(0))?.collect::<std::result::Result<Vec<_>,_>>()?;
+    ids.iter().map(|id|shift_summary(&conn,id)).collect()
+}
+
+// ───────────────────────── 采购应付 ─────────────────────────
+
+pub fn pay_purchase(pool: &SqlitePool, auth: &AuthContext, order_id: &str, amount: Cents, method: PaymentMethod, note: &str) -> Result<Cents> {
+    auth.require(Permission::Collect)?;
+    ensure(amount>0,"付款金额必须大于 0")?;
+    let mut conn=pool.get()?; let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (supplier_id,status,total):(Option<String>,String,Cents)=tx.query_row("SELECT supplier_id,status,total FROM purchase_orders WHERE id=?1",[order_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    ensure(status=="received"||status=="partial"||status=="received_partial","仅已入库/部分到货的采购单可登记付款")?;
+    let paid:Cents=tx.query_row("SELECT COALESCE(SUM(amount),0) FROM purchase_payments WHERE order_id=?1",[order_id],|r|r.get(0))?;
+    ensure(paid+amount<=total,"付款金额不能超过应付余额")?;
+    let id=new_id(); let now=now_str();
+    tx.execute("INSERT INTO purchase_payments(id,order_id,supplier_id,method,amount,operator,note,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![id,order_id,supplier_id,method.as_str(),amount,auth.user_id,note.trim(),now])?;
+    repo::audit(&tx,&auth.user_id,"pay_purchase","purchase_orders",order_id,&format!("采购付款 {} 分（{}），累计付款 {} 分",amount,method.label(),paid+amount))?;
+    tx.commit()?; Ok(paid+amount)
 }
 
 pub fn list_users(pool: &SqlitePool, auth: &AuthContext) -> Result<Vec<UserRow>> {
@@ -1680,7 +1802,17 @@ pub fn add_deposit(
     amount: Cents,
     method: PaymentMethod,
 ) -> Result<()> {
+    add_deposit_mixed(pool, auth, order_id, &[(method, amount)])
+}
+
+pub fn add_deposit_mixed(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    order_id: &str,
+    payments: &[(PaymentMethod, Cents)],
+) -> Result<()> {
     auth.require(Permission::Collect)?;
+    let amount = validate_tenders(payments)?;
     ensure(amount > 0, "定金金额必须大于 0")?;
     let mut conn = pool.get()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1701,16 +1833,11 @@ pub fn add_deposit(
         |r| r.get(0),
     )?;
     ensure(warranty_free == 0, "质保免单工单无需收取定金")?;
-    add_payment(
-        &tx,
-        "repair",
-        order_id,
-        "deposit",
-        method,
-        amount,
-        &auth.user_id,
-        "定金",
-    )?;
+    for (method, part) in payments {
+        if *part > 0 {
+            add_payment(&tx, "repair", order_id, "deposit", *method, *part, &auth.user_id, "定金")?;
+        }
+    }
     tx.execute(
         "UPDATE repair_orders SET deposit=deposit+?2, updated_at=?3 WHERE id=?1",
         params![order_id, amount, now_str()],
@@ -1721,7 +1848,7 @@ pub fn add_deposit(
         "add_deposit",
         "repair_orders",
         order_id,
-        &format!("定金 {} 分", amount),
+        &format!("定金 {} 分（{}）", amount, tender_text(payments)),
     )?;
     tx.commit()?;
     Ok(())
@@ -1734,7 +1861,17 @@ pub fn pay_repair(
     amount: Cents,
     method: PaymentMethod,
 ) -> Result<()> {
+    pay_repair_mixed(pool, auth, order_id, &[(method, amount)])
+}
+
+pub fn pay_repair_mixed(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    order_id: &str,
+    payments: &[(PaymentMethod, Cents)],
+) -> Result<()> {
     auth.require(Permission::Collect)?;
+    let amount = validate_tenders(payments)?;
     ensure(amount > 0, "收款金额必须大于 0")?;
     let mut conn = pool.get()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1752,16 +1889,11 @@ pub fn pay_repair(
     let due = (final_fee - paid_before).max(0);
     ensure(due > 0, "该工单已收清款项")?;
     ensure(amount <= due, "收款金额超过应收余额")?;
-    add_payment(
-        &tx,
-        "repair",
-        order_id,
-        "payment",
-        method,
-        amount,
-        &auth.user_id,
-        "尾款",
-    )?;
+    for (method, part) in payments {
+        if *part > 0 {
+            add_payment(&tx, "repair", order_id, "payment", *method, *part, &auth.user_id, "尾款")?;
+        }
+    }
     let paid = paid_before + amount;
     tx.execute(
         "UPDATE repair_orders SET updated_at=?2 WHERE id=?1",
@@ -1773,7 +1905,7 @@ pub fn pay_repair(
         "pay_repair",
         "repair_orders",
         order_id,
-        &format!("收款 {} 分，累计 {} 分", amount, paid),
+        &format!("收款 {} 分（{}），累计 {} 分", amount, tender_text(payments), paid),
     )?;
     tx.commit()?;
     Ok(())
@@ -2246,7 +2378,8 @@ pub fn list_purchases(pool: &SqlitePool, auth: &AuthContext) -> Result<Vec<Purch
                 COALESCE((SELECT SUM(pi.qty) FROM purchase_items pi WHERE pi.order_id=p.id),0),
                 COALESCE((SELECT SUM(pi.qty*pi.unit_cost) FROM purchase_items pi WHERE pi.order_id=p.id),0),
                 COALESCE((SELECT COALESCE(pt.name,'未知配件') FROM purchase_items pi LEFT JOIN parts pt ON pt.id=pi.part_id WHERE pi.order_id=p.id ORDER BY pi.rowid LIMIT 1),''),
-                (SELECT COUNT(*) FROM purchase_items pi WHERE pi.order_id=p.id)
+                (SELECT COUNT(*) FROM purchase_items pi WHERE pi.order_id=p.id),
+                COALESCE((SELECT SUM(pp.amount) FROM purchase_payments pp WHERE pp.order_id=p.id),0)
          FROM purchase_orders p LEFT JOIN suppliers s ON s.id=p.supplier_id
          ORDER BY p.created_at DESC LIMIT 500",
     )?;
@@ -2262,16 +2395,24 @@ pub fn list_purchases(pool: &SqlitePool, auth: &AuthContext) -> Result<Vec<Purch
         } else {
             format!("{} 等{}项", first_name, item_count)
         };
+        let total: Cents = r.get(4)?;
+        let status: String = r.get(3)?;
+        let paid_amount: Cents = r.get(10)?;
+        let unpaid_amount = if status == "received" || status == "partial" || status == "received_partial" {
+            (total - paid_amount).max(0)
+        } else { 0 };
         Ok(PurchaseRow {
             id: r.get(0)?,
             order_no: r.get(1)?,
             supplier: r.get(2)?,
-            status: r.get(3)?,
-            total: r.get(4)?,
+            status,
+            total,
             expected_total,
             total_qty,
             item_summary,
             created_at: r.get(5)?,
+            paid_amount,
+            unpaid_amount,
         })
     })?;
     rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -2587,6 +2728,18 @@ pub fn create_sale(
     discount: Cents,
     customer_id: Option<&str>,
 ) -> Result<String> {
+    let tenders = if paid > 0 { vec![(method, paid)] } else { Vec::new() };
+    create_sale_mixed(pool, auth, items, &tenders, discount, customer_id)
+}
+
+pub fn create_sale_mixed(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    items: &[SaleItem],
+    payments: &[(PaymentMethod, Cents)],
+    discount: Cents,
+    customer_id: Option<&str>,
+) -> Result<String> {
     auth.require(Permission::Collect)?;
     ensure(!items.is_empty(), "购物车为空")?;
     ensure(discount >= 0, "优惠金额不能为负")?;
@@ -2597,8 +2750,10 @@ pub fn create_sale(
     let subtotal: Cents = items.iter().map(|it| it.qty * it.unit_price).sum();
     ensure(discount <= subtotal, "优惠金额不能超过商品合计")?;
     let total = subtotal - discount;
-    ensure(paid >= 0, "实收金额不能为负")?;
+    let paid = validate_tenders(payments)?;
     ensure(paid <= total, "实收金额不能超过应收金额")?;
+    // 订单表只保存主支付方式（外键指向 payment_methods）；组合支付的各渠道明细以 payments 流水为准。
+    let payment_method_key = payments.iter().find(|(_, a)| *a > 0).map(|(m, _)| m.as_str().to_string()).unwrap_or_else(|| "cash".to_string());
     let mut conn = pool.get()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     for it in items {
@@ -2629,7 +2784,7 @@ pub fn create_sale(
     tx.execute(
         "INSERT INTO orders(id,order_no,customer_id,total,discount,paid,status,created_at,salesperson_id,payment_method_id,round_off_amount,current_debt,total_debt,payment_status,warehouse_id,store_id)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?5,?11,?11,?12,'wh_central','store_main')",
-        params![id, no, customer_id, total, discount, paid, status, now_str(), auth.user_id, method.as_str(), debt, payment_status],
+        params![id, no, customer_id, total, discount, paid, status, now_str(), auth.user_id, payment_method_key, debt, payment_status],
     )?;
     for it in items {
         let (_, move_id) = repo::apply_out(
@@ -2655,17 +2810,10 @@ pub fn create_sale(
         };
         tx.execute("INSERT INTO order_items(id,order_id,part_id,name,qty,unit_price,unit_cost) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![new_id(),id,it.part_id,name,it.qty,it.unit_price,unit_cost])?;
     }
-    if paid > 0 {
-        add_payment(
-            &tx,
-            "sale",
-            &id,
-            "payment",
-            method,
-            paid,
-            &auth.user_id,
-            "零售收款",
-        )?;
+    for (method, amount) in payments {
+        if *amount > 0 {
+            add_payment(&tx, "sale", &id, "payment", *method, *amount, &auth.user_id, "零售收款")?;
+        }
     }
     repo::audit(
         &tx,
@@ -2673,7 +2821,7 @@ pub fn create_sale(
         "create_sale",
         "orders",
         &id,
-        &format!("应收 {} 分，优惠 {} 分，实收 {} 分", total, discount, paid),
+        &format!("应收 {} 分，优惠 {} 分，实收 {} 分（{}）", total, discount, paid, tender_text(payments)),
     )?;
     tx.commit()?;
     Ok(id)
@@ -2686,7 +2834,17 @@ pub fn repay_credit(
     amount: Cents,
     method: PaymentMethod,
 ) -> Result<()> {
+    repay_credit_mixed(pool, auth, order_id, &[(method, amount)])
+}
+
+pub fn repay_credit_mixed(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    order_id: &str,
+    payments: &[(PaymentMethod, Cents)],
+) -> Result<()> {
     auth.require(Permission::Collect)?;
+    let amount = validate_tenders(payments)?;
     ensure(amount > 0, "还款金额必须大于 0")?;
     let mut conn = pool.get()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2701,16 +2859,11 @@ pub fn repay_credit(
     ensure(status == "credit", "仅赊账订单可还款")?;
     ensure(paid + amount <= total, "还款金额超过未付金额")?;
     let new_paid = paid + amount;
-    add_payment(
-        &tx,
-        "sale",
-        order_id,
-        "credit_repay",
-        method,
-        amount,
-        &auth.user_id,
-        "赊账还款",
-    )?;
+    for (method, part) in payments {
+        if *part > 0 {
+            add_payment(&tx, "sale", order_id, "credit_repay", *method, *part, &auth.user_id, "赊账还款")?;
+        }
+    }
     let new_status = if new_paid >= total { "paid" } else { "credit" };
     let new_payment_status = if new_paid >= total {
         "paid"
@@ -2730,7 +2883,7 @@ pub fn repay_credit(
         "repay_credit",
         "orders",
         order_id,
-        &format!("还款 {} 分，累计 {} 分", amount, new_paid),
+        &format!("还款 {} 分（{}），累计 {} 分", amount, tender_text(payments), new_paid),
     )?;
     tx.commit()?;
     Ok(())
@@ -2742,6 +2895,25 @@ pub fn return_sale(
     order_id: &str,
     lines: &[(String, i64)],
     method: PaymentMethod,
+) -> Result<()> {
+    return_sale_inner(pool, auth, order_id, lines, Some(method))
+}
+
+pub fn return_sale_auto(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    order_id: &str,
+    lines: &[(String, i64)],
+) -> Result<()> {
+    return_sale_inner(pool, auth, order_id, lines, None)
+}
+
+fn return_sale_inner(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    order_id: &str,
+    lines: &[(String, i64)],
+    method: Option<PaymentMethod>,
 ) -> Result<()> {
     auth.require(Permission::Collect)?;
     ensure(!lines.is_empty(), "退货明细不能为空")?;
@@ -2804,16 +2976,39 @@ pub fn return_sale(
     )?;
     let cash_refund = refund.min(paid);
     if cash_refund > 0 {
-        add_payment(
-            &tx,
-            "sale",
-            order_id,
-            "refund",
-            method,
-            cash_refund,
-            &auth.user_id,
-            "零售退款",
-        )?;
+        if let Some(m) = method {
+            add_payment(&tx, "sale", order_id, "refund", m, cash_refund, &auth.user_id, "零售退款")?;
+        } else {
+            // 混合支付：按原支付流水顺序，将退款退回到仍有余额的原始支付方式。
+            let mut balances: Vec<(PaymentMethod, Cents)> = Vec::new();
+            let mut stmt = tx.prepare(
+                "SELECT method, kind, amount FROM payments WHERE ref_type='sale' AND ref_id=?1 ORDER BY created_at, id",
+            )?;
+            let rows = stmt.query_map([order_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Cents>(2)?))
+            })?;
+            for row in rows {
+                let (m, kind, amount) = row?;
+                let pm = PaymentMethod::parse(&m);
+                if let Some(slot) = balances.iter_mut().find(|(x, _)| *x == pm) {
+                    if kind == "refund" { slot.1 -= amount; } else if kind == "payment" || kind == "credit_repay" { slot.1 += amount; }
+                } else if kind == "payment" || kind == "credit_repay" {
+                    balances.push((pm, amount));
+                }
+            }
+            let mut remaining = cash_refund;
+            for (pm, balance) in balances {
+                if remaining <= 0 { break; }
+                let take = remaining.min(balance.max(0));
+                if take > 0 {
+                    add_payment(&tx, "sale", order_id, "refund", pm, take, &auth.user_id, "零售退款")?;
+                    remaining -= take;
+                }
+            }
+            if remaining > 0 {
+                add_payment(&tx, "sale", order_id, "refund", PaymentMethod::Cash, remaining, &auth.user_id, "零售退款")?;
+            }
+        }
     }
     let new_paid = paid - cash_refund;
     let new_status = if prev_refund + refund >= total {

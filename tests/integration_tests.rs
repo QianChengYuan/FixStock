@@ -2783,3 +2783,49 @@ fn quote_discount_and_warranty_free_flow() {
     );
     let _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn mixed_payments_shift_close_and_purchase_payable() {
+    let (pool, path) = test_pool();
+    let auth = admin(&pool);
+    let part = add_part(&pool, &auth, "MIX-001", 2500);
+    let po = stock_in(&pool, &auth, &part, 5, 1000);
+    let rows = service::list_purchases(&pool, &auth).unwrap();
+    let row = rows.iter().find(|x| x.id == po).unwrap();
+    assert_eq!(row.unpaid_amount, 5000);
+    service::pay_purchase(&pool, &auth, &row.id, 3000, PaymentMethod::Cash, "首付").unwrap();
+    let rows = service::list_purchases(&pool, &auth).unwrap();
+    let row = rows.iter().find(|x| x.id == po).unwrap();
+    assert_eq!(row.paid_amount, 3000);
+    assert_eq!(row.unpaid_amount, 2000);
+    assert!(service::pay_purchase(&pool, &auth, &row.id, 3000, PaymentMethod::Cash, "超付").is_err());
+
+    let shift_id = service::open_shift(&pool, &auth, 10000).unwrap();
+    assert!(service::open_shift(&pool, &auth, 0).is_err());
+    let item = SaleItem { part_id: part.clone(), name: "混合支付配件".into(), qty: 1, unit_price: 2500 };
+    let sale = service::create_sale_mixed(&pool, &auth, &[item.clone()],
+        &[(PaymentMethod::Wechat, 1000), (PaymentMethod::Alipay, 1500)], 0, None).unwrap();
+    let shift = service::current_shift(&pool).unwrap().unwrap();
+    assert_eq!(shift.id, shift_id);
+    assert_eq!(shift.total_inflow, 2500);
+    assert_eq!(shift.expected_cash, 10000);
+    assert_eq!(shift.methods.len(), 2);
+    assert!(service::close_shift(&pool, &auth, 10000, "盘点一致").unwrap().cash_diff == 0);
+    assert!(service::current_shift(&pool).unwrap().is_none());
+    assert_eq!(service::list_shifts(&pool).unwrap().len(), 1);
+    let _ = sale;
+
+    service::open_shift(&pool, &auth, 0).unwrap();
+    let sale2 = service::create_sale_mixed(&pool, &auth, &[item],
+        &[(PaymentMethod::Cash, 1000), (PaymentMethod::Wechat, 1500)], 0, None).unwrap();
+    let detail = service::sale_detail(&pool, &auth, &sale2).unwrap();
+    let line = detail.items.first().unwrap();
+    service::return_sale_auto(&pool, &auth, &sale2, &[(line.id.clone(), 1)]).unwrap();
+    let conn = pool.get().unwrap();
+    let (refund_total, refund_kinds): (Cents, i64) = conn.query_row(
+        "SELECT COALESCE(SUM(amount),0), COUNT(*) FROM payments WHERE ref_type='sale' AND ref_id=?1 AND kind='refund'",
+        [&sale2], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(refund_total, 2500);
+    assert_eq!(refund_kinds, 2);
+    let _ = std::fs::remove_file(path);
+}
