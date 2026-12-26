@@ -19,21 +19,21 @@ type ReleaseInfo = {
 }
 
 const fallback: ReleaseInfo = {
-  tag_name: 'v1.1.0',
-  name: 'FixStock v1.1.0',
-  html_url: 'https://github.com/QianChengYuan/FixStock/releases/tag/v1.1.0',
-  published_at: '2026-12-17T16:55:07Z',
+  tag_name: 'v1.2.0',
+  name: 'FixStock v1.2.0',
+  html_url: 'https://github.com/QianChengYuan/FixStock/releases/tag/v1.2.0',
+  published_at: '2026-12-26T18:06:49Z',
   assets: [
     {
       name: 'FixStock.exe',
       browser_download_url:
-        'https://github.com/QianChengYuan/FixStock/releases/download/v1.1.0/FixStock.exe',
-      size: 22601728
+        'https://github.com/QianChengYuan/FixStock/releases/download/v1.2.0/FixStock.exe',
+      size: 22858240
     },
     {
       name: 'FixStock.exe.sha256',
       browser_download_url:
-        'https://github.com/QianChengYuan/FixStock/releases/download/v1.1.0/FixStock.exe.sha256',
+        'https://github.com/QianChengYuan/FixStock/releases/download/v1.2.0/FixStock.exe.sha256',
       size: 84
     }
   ]
@@ -62,7 +62,7 @@ onMounted(async () => {
   }
 })
 
-const version = computed(() => release.value.tag_name || 'v1.1.0')
+const version = computed(() => release.value.tag_name || 'v1.2.0')
 const exeAsset = computed(() => release.value.assets.find((asset) => asset.name === 'FixStock.exe'))
 const shaAsset = computed(() =>
   release.value.assets.find((asset) => asset.name === 'FixStock.exe.sha256')
