@@ -2,6 +2,12 @@
 
 手机维修行业进销存桌面系统（Rust + GPUI Kit + SQLite）。
 
+## 官网与文档
+
+- 官网：<https://qianchengyuan.github.io/FixStock/>
+- 下载、功能特性、更新日志与使用文档均可在官网查看。
+- 官网源码位于 [`website/`](website/README.md)，使用 VitePress 构建，推送 `website/**` 变更后由 GitHub Actions 自动部署到 GitHub Pages。
+
 ## 运行
 
 ```bash
