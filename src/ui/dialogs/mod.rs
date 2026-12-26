@@ -17,6 +17,7 @@ mod account;
 mod base_hub;
 mod recycle;
 mod settings_data;
+mod print_preview;
 
 impl App {
     // -----------------------------------------------------------------------
@@ -25,7 +26,9 @@ impl App {
 
     pub(crate) fn dialogs_view(&mut self, window: &mut Window, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
         let p = Palette::new(self.dark);
-        let dialog = if self.repair.show_repair_device_picker {
+        let dialog = if self.print_preview.is_some() {
+            Some(self.print_preview_dialog(cx))
+        } else if self.repair.show_repair_device_picker {
             Some(self.repair_device_picker_dialog(window, cx))
         } else if self.repair.show_repair_customer_picker {
             Some(self.repair_customer_picker_dialog(window, cx))

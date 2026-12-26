@@ -39,6 +39,8 @@ pub enum Task {
         auth: AuthContext,
         id: String,
         items: Vec<QuoteItem>,
+        line_discounts: Vec<Cents>,
+        order_discount: Cents,
     },
     ConfirmQuote {
         auth: AuthContext,
@@ -367,6 +369,7 @@ pub enum ResultData {
     Expenses(Vec<IncomeExpenseRow>),
     Recycles(Vec<RecycleRow>),
     DataReset(String),
+    PrintPreview(PrintReady),
     Text(String),
     Unit,
 }
@@ -428,8 +431,21 @@ fn handle(pool: &SqlitePool, task: Task) -> Result<ResultData> {
             service::start_inspect(pool, &auth, &id)?;
             ResultData::Unit
         }
-        Task::SetQuote { auth, id, items } => {
-            service::set_quote(pool, &auth, &id, &items)?;
+        Task::SetQuote {
+            auth,
+            id,
+            items,
+            line_discounts,
+            order_discount,
+        } => {
+            service::set_quote_discounted(
+                pool,
+                &auth,
+                &id,
+                &items,
+                &line_discounts,
+                order_discount,
+            )?;
             ResultData::Unit
         }
         Task::ConfirmQuote { auth, id } => {
@@ -595,8 +611,7 @@ fn handle(pool: &SqlitePool, task: Task) -> Result<ResultData> {
     Task::PrintDocument { auth, document } => {
         let settings = service::load_settings(pool)?;
         let ready = crate::print::prepare_print(pool, &auth, &settings, &document)?;
-        crate::print::launch_print_preview(&ready.path)?;
-        ResultData::Text(format!("{} 打印预览已生成并打开：{}", ready.title, ready.path))
+        ResultData::PrintPreview(ready)
     }
     Task::LoadDemoData { auth } => {
         service::load_demo_data(pool, &auth)?;

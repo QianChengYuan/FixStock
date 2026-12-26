@@ -243,6 +243,7 @@ pub struct App {
     settings_ui: SettingsUi,
     data: DataCache,
     inputs: HashMap<String, Entity<InputState>>,
+    print_preview: Option<PrintReady>,
 }
 
 impl App {
@@ -268,6 +269,7 @@ impl App {
             settings_ui: SettingsUi::default(),
             data: DataCache::default(),
             inputs: HashMap::new(),
+            print_preview: None,
         };
         app.send(Task::LoadModels);
         app.send(Task::LoadSettings);
@@ -322,6 +324,10 @@ impl App {
                 ResultData::Dictionaries(v) => self.dictionary.dicts = v,
                 ResultData::Expenses(v) => self.data.expenses = v,
                 ResultData::Recycles(v) => self.data.recycles = v,
+                ResultData::PrintPreview(ready) => {
+                    self.toast.clear();
+                    self.print_preview = Some(ready);
+                }
             ResultData::DataReset(message) => {
                 // 大范围数据变更后，清掉可能指向已删除记录的临时表单/购物车状态。
                 self.settings_ui.show_demo_seed = false;
@@ -356,6 +362,7 @@ impl App {
                 self.finance.show_recycle_customer_picker = false;
                 self.finance.recycle_detail_id = None;
                 self.finance.recycle_void = None;
+                self.print_preview = None;
                 self.toast.success(message);
                 self.refresh();
             }

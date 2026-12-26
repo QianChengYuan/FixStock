@@ -86,7 +86,7 @@ impl App {
                 id: rid,
             });
         }
-        let existing: Vec<(String, i64, Cents, Option<String>, bool)> = self
+        let existing: Vec<(String, i64, Cents, Option<String>, bool, Cents)> = self
             .repair.detail
             .as_ref()
             .filter(|d| id.as_ref().map_or(false, |rid| &d.id == rid))
@@ -105,10 +105,12 @@ impl App {
             });
             self.ensure_input("quote_name_0", "项目 / 工时", "", false, window, cx);
             self.ensure_input("quote_price_0", "0.00", "0", false, window, cx);
+            self.ensure_input("quote_disc_0", "0.00", "0", false, window, cx);
             self.set_text("quote_name_0", "", window, cx);
             self.set_text("quote_price_0", "", window, cx);
+            self.set_text("quote_disc_0", "0", window, cx);
         } else {
-            for (i, (name, qty, unit_price, part_id, is_labor)) in existing.iter().enumerate() {
+            for (i, (name, qty, unit_price, part_id, is_labor, discount)) in existing.iter().enumerate() {
                 self.repair.quote_rows.push(QuoteRow {
                     qty: *qty,
                     part_id: part_id.clone(),
@@ -116,8 +118,10 @@ impl App {
                 });
                 let name_key = format!("quote_name_{i}");
                 let price_key = format!("quote_price_{i}");
+                let disc_key = format!("quote_disc_{i}");
                 self.ensure_input(&name_key, "项目 / 工时", "", false, window, cx);
                 self.ensure_input(&price_key, "0.00", "0", false, window, cx);
+                self.ensure_input(&disc_key, "0.00", "0", false, window, cx);
                 self.set_text(&name_key, name, window, cx);
                 self.set_text(
                     &price_key,
@@ -125,8 +129,32 @@ impl App {
                     window,
                     cx,
                 );
+                if *discount > 0 {
+                    self.set_text(&disc_key, &format!("{:.2}", *discount as f64 / 100.0), window, cx);
+                } else {
+                    self.set_text(&disc_key, "0", window, cx);
+                }
             }
         }
+        let warranty_free = self
+            .repair
+            .detail
+            .as_ref()
+            .filter(|d| id.as_ref().map_or(false, |rid| &d.id == rid))
+            .map(|d| d.warranty_free)
+            .unwrap_or(false);
+        self.ensure_input("quote_order_discount", "0.00", "0", false, window, cx);
+        self.set_text("quote_order_discount", "0", window, cx);
+        self.repair.quote_discount_sub = None;
+        if let Some(state) = self.inputs.get("quote_order_discount").cloned() {
+            let sub = cx.subscribe(&state, |_this: &mut App, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
+            self.repair.quote_discount_sub = Some(sub);
+        }
+        let _ = warranty_free;
         self.repair.show_quote = true;
         cx.notify();
     }
@@ -415,17 +443,31 @@ impl App {
             .session.auth
             .as_ref()
             .map_or(false, |a| a.role == AppRole::Admin);
+        let mut header = h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(6.))
+            .child(Label::new(r.order_no.clone()).text_size(px(TEXT_AUX)).text_color(p.primary))
+            .child(Label::new(status.label()).text_size(px(TEXT_MICRO)).text_color(p.status(status)));
+        if r.warranty_free {
+            header = header.child(
+                div()
+                    .rounded(px(4.))
+                    .px(px(5.))
+                    .py(px(1.))
+                    .bg(p.success.opacity(0.12))
+                    .child(
+                        Label::new("质保免单")
+                            .text_size(px(TEXT_MICRO))
+                            .text_color(p.success),
+                    ),
+            );
+        }
+        header = header
+            .child(div().flex_1())
+            .child(Label::new(r.customer_name.clone()).text_size(px(TEXT_MICRO)).text_color(p.muted));
         body = body
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(Label::new(r.order_no.clone()).text_size(px(TEXT_AUX)).text_color(p.primary))
-                    .child(Label::new(status.label()).text_size(px(TEXT_MICRO)).text_color(p.status(status)))
-                    .child(div().flex_1())
-                    .child(Label::new(r.customer_name.clone()).text_size(px(TEXT_MICRO)).text_color(p.muted)),
-            )
+            .child(header)
             .child(Label::new("机型型号 · IMEI").text_size(px(TEXT_MICRO)).text_color(p.muted))
             .child(Label::new(r.device.clone()).text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(p.text))
             .child(Label::new("检测结论").text_size(px(TEXT_MICRO)).text_color(p.muted))
@@ -503,7 +545,8 @@ impl App {
             if d.quote.is_empty() {
                 body = body.child(Label::new("暂未报价").text_size(px(TEXT_AUX)).text_color(p.muted));
             }
-            for (name, qty, price, _, _) in &d.quote {
+            for (name, qty, price, _, _, discount) in &d.quote {
+                let net = (*price * *qty - *discount).max(0);
                 body = body.child(
                     h_flex()
                         .w_full()
@@ -518,11 +561,60 @@ impl App {
                                 .truncate(),
                         )
                         .child(
-                            Label::new(format!("×{qty}  {}", fmt_money(*price * *qty)))
+                            Label::new(if *discount > 0 {
+                                format!("×{qty}  {} (优惠 -{})", fmt_money(net), fmt_money(*discount))
+                            } else {
+                                format!("×{qty}  {}", fmt_money(net))
+                            })
                                 .flex_shrink_0()
                                 .text_size(px(TEXT_MICRO))
                                 .text_color(p.muted),
                         ),
+                );
+            }
+            let line_discount_total: i64 = d.quote.iter().map(|(_, _, _, _, _, discount)| *discount).sum();
+            let order_discount = if d.warranty_free {
+                d.quote_discount
+            } else {
+                d.quote_discount.max(0)
+            };
+            if line_discount_total > 0 {
+                body = body.child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .child(Label::new("明细优惠合计").text_size(px(TEXT_AUX)).text_color(p.muted))
+                        .child(
+                            Label::new(format!("-{}", fmt_money(line_discount_total)))
+                                .text_size(px(TEXT_AUX))
+                                .text_color(p.success),
+                        ),
+                );
+            }
+            if order_discount > 0 {
+                let label = if d.warranty_free { "质保免单" } else { "整单优惠" };
+                body = body.child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .child(Label::new(label).text_size(px(TEXT_AUX)).text_color(p.muted))
+                        .child(
+                            Label::new(format!("-{}", fmt_money(order_discount)))
+                                .text_size(px(TEXT_AUX))
+                                .text_color(p.success),
+                        ),
+                );
+            }
+            if d.warranty_free {
+                let parent = d
+                    .parent_order_no
+                    .as_ref()
+                    .map(|no| format!("原工单 {no}"))
+                    .unwrap_or_else(|| "历史质保期内返修".into());
+                body = body.child(
+                    Label::new(format!("{parent} · 应收已自动减免为 0"))
+                        .text_size(px(TEXT_MICRO))
+                        .text_color(p.success),
                 );
             }
             let payable =
@@ -739,7 +831,8 @@ impl App {
         if matches!(
             status,
             RepairStatus::Pending | RepairStatus::Inspect | RepairStatus::Quoted | RepairStatus::Repairing
-        ) {
+        ) && !r.warranty_free
+        {
             action_row = action_row.child(
                 Button::new("act-deposit")
                     .ghost()

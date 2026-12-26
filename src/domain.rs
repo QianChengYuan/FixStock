@@ -355,6 +355,8 @@ pub struct RepairRow {
     pub final_fee: Cents,
     pub technician_name: String,
     pub created_at: String,
+    /// 质保期内返修自动免单。
+    pub warranty_free: bool,
 }
 impl RepairRow {
     /// 列表展示金额：完工/待取机用最终应收，否则用报价合计。
@@ -376,10 +378,18 @@ pub struct RepairDetail {
     pub fault_desc: String,
     pub quoted_fee: Cents,
     pub final_fee: Cents,
+    /// 报价整单优惠（含质保免单金额）。
+    pub quote_discount: Cents,
+    /// 本单为历史质保期内返修，应收固定为 0。
+    pub warranty_free: bool,
+    /// 返修关联的原工单号与原质保到期时间。
+    pub parent_order_no: Option<String>,
+    pub parent_warranty_end: Option<String>,
     pub parts_cost: Cents,
     pub deposit: Cents,
     pub paid: Cents,
-    pub quote: Vec<(String, i64, Cents, Option<String>, bool)>,
+    /// (名称, 数量, 单价, 配件 ID, 是否工时, 行优惠金额)
+    pub quote: Vec<(String, i64, Cents, Option<String>, bool, Cents)>,
     pub usages: Vec<(String, i64, Cents, ChargeType)>,
     pub usage_ids: Vec<String>,
     pub usage_details: Vec<PartUsageRow>,
@@ -482,6 +492,29 @@ impl PrintDocument {
 pub struct PrintReady {
     pub title: String,
     pub path: String,
+    pub preview: PrintPreview,
+}
+
+/// 应用内轻量打印预览的数据模型；与 HTML/PDF 输出使用同一份业务数据。
+#[derive(Clone, Debug, Default)]
+pub struct PrintPreview {
+    pub title: String,
+    pub subtitle: String,
+    pub thermal: bool,
+    pub store_name: String,
+    pub store_phone: String,
+    pub store_address: String,
+    pub fields: Vec<(String, String)>,
+    pub tables: Vec<PrintPreviewTable>,
+    pub summary: Vec<(String, String, bool)>,
+    pub notes: Vec<String>,
+    pub signatures: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PrintPreviewTable {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<String>>,
 }
 #[derive(Clone, Debug)]
 pub struct StockMoveRow {

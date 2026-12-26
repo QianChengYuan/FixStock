@@ -527,18 +527,21 @@ impl App {
         for i in 0..self.repair.quote_rows.len() {
             let k1 = format!("quote_name_{i}");
             let k2 = format!("quote_price_{i}");
+            let k3 = format!("quote_disc_{i}");
             self.ensure_input(&k1, "项目 / 工时", "", false, window, cx);
             self.ensure_input(&k2, "0.00", "0", false, window, cx);
+            self.ensure_input(&k3, "0.00", "0", false, window, cx);
         }
         let mut body = v_flex().w_full().gap(px(8.));
         body = body.child(table_header(
             &p,
-            &["项目", "数量", "单价（元）", ""],
-            &[0., 104., 120., 36.],
+            &["项目", "数量", "单价（元）", "优惠（元）", ""],
+            &[0., 88., 104., 94., 32.],
         ));
         for i in 0..self.repair.quote_rows.len() {
             let k1 = format!("quote_name_{i}");
             let k2 = format!("quote_price_{i}");
+            let k3 = format!("quote_disc_{i}");
             let qty = self.repair.quote_rows[i].qty;
             let iq = i;
             body = body.child(
@@ -551,7 +554,7 @@ impl App {
                     .child(div().flex_1().min_w(px(0.)).child(self.input_el(&k1)))
                     .child(
                         h_flex()
-                            .w(px(104.))
+                            .w(px(88.))
                             .flex_shrink_0()
                             .items_center()
                             .justify_between()
@@ -581,9 +584,10 @@ impl App {
                                     })),
                             ),
                     )
-                    .child(div().w(px(120.)).flex_shrink_0().child(self.input_el(&k2)))
+                    .child(div().w(px(104.)).flex_shrink_0().child(self.input_el(&k2)))
+                    .child(div().w(px(94.)).flex_shrink_0().child(self.input_el(&k3)))
                     .child(
-                        div().w(px(36.)).flex_shrink_0().child(
+                        div().w(px(32.)).flex_shrink_0().child(
                             Button::new(format!("quote-del-{i}"))
                                 .ghost()
                                 .small()
@@ -596,6 +600,7 @@ impl App {
                                         String,
                                         i64,
                                         String,
+                                        String,
                                         Option<String>,
                                         bool,
                                     )> = Vec::new();
@@ -604,30 +609,34 @@ impl App {
                                             this.text(&format!("quote_name_{j}"), cx),
                                             this.repair.quote_rows[j].qty,
                                             this.text(&format!("quote_price_{j}"), cx),
+                                            this.text(&format!("quote_disc_{j}"), cx),
                                             this.repair.quote_rows[j].part_id.clone(),
                                             this.repair.quote_rows[j].is_labor,
                                         ));
                                     }
                                     values.remove(iq);
                                     if values.is_empty() {
-                                        values.push((String::new(), 1, String::new(), None, false));
+                                        values.push((String::new(), 1, String::new(), String::new(), None, false));
                                     }
                                     this.repair.quote_rows = values
                                         .iter()
                                         .map(|v| QuoteRow {
                                             qty: v.1,
-                                            part_id: v.3.clone(),
-                                            is_labor: v.4,
+                                            part_id: v.4.clone(),
+                                            is_labor: v.5,
                                         })
                                         .collect();
                                     this.inputs.retain(|k, _| !k.starts_with("quote_"));
-                                    for (j, (name, _, price, _, _)) in values.iter().enumerate() {
+                                    for (j, (name, _, price, discount, _, _)) in values.iter().enumerate() {
                                         let nk = format!("quote_name_{j}");
                                         let pk = format!("quote_price_{j}");
+                                        let dk = format!("quote_disc_{j}");
                                         this.ensure_input(&nk, "项目 / 工时", "", false, window, cx);
                                         this.ensure_input(&pk, "0.00", "0", false, window, cx);
+                                        this.ensure_input(&dk, "0.00", "0", false, window, cx);
                                         this.set_text(&nk, name, window, cx);
                                         this.set_text(&pk, price, window, cx);
+                                        this.set_text(&dk, discount, window, cx);
                                     }
                                     cx.notify();
                                 })),
@@ -729,21 +738,102 @@ impl App {
                 .text_color(p.muted),
         );
         let id = self.repair.selected_repair.clone();
-        let total: Cents = (0..self.repair.quote_rows.len())
-            .filter_map(|i| {
-                let price = parse_money_cents(&self.text(&format!("quote_price_{i}"), cx))?;
-                if price < 0 {
-                    return None;
-                }
-                Some(price * self.repair.quote_rows[i].qty)
-            })
-            .sum();
+        let warranty_free = self
+            .repair
+            .detail
+            .as_ref()
+            .filter(|d| id.as_ref().map_or(false, |rid| &d.id == rid))
+            .map(|d| d.warranty_free)
+            .unwrap_or(false);
+        let parent_order_no = self
+            .repair
+            .detail
+            .as_ref()
+            .filter(|d| id.as_ref().map_or(false, |rid| &d.id == rid))
+            .and_then(|d| d.parent_order_no.clone());
+        if warranty_free {
+            let linked = parent_order_no
+                .as_ref()
+                .map(|no| format!(" · 原工单 {no}"))
+                .unwrap_or_default();
+            body = body.child(
+                div()
+                    .w_full()
+                    .rounded(px(8.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .bg(p.success.opacity(0.1))
+                    .child(
+                        Label::new(format!("质保期内返修{linked} · 本单自动 0 元免单"))
+                            .text_size(px(TEXT_AUX))
+                            .text_color(p.success),
+                    ),
+            );
+        } else {
+            body = body.child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        Label::new("整单优惠（元）")
+                            .text_size(px(TEXT_AUX))
+                            .text_color(p.text),
+                    )
+                    .child(
+                        div()
+                            .w(px(120.))
+                            .child(self.input_el("quote_order_discount")),
+                    )
+                    .child(
+                        Label::new("逐项优惠填在明细行；整单优惠不能超过折后小计")
+                            .text_size(px(TEXT_MICRO))
+                            .text_color(p.muted),
+                    ),
+            );
+        }
+        let mut subtotal: Cents = 0;
+        let mut gross_total: Cents = 0;
+        for i in 0..self.repair.quote_rows.len() {
+            let Some(price) = parse_money_cents(&self.text(&format!("quote_price_{i}"), cx)) else {
+                continue;
+            };
+            if price < 0 {
+                continue;
+            }
+            let gross = price.saturating_mul(self.repair.quote_rows[i].qty);
+            gross_total += gross;
+            let discount = parse_money_cents(&self.text(&format!("quote_disc_{i}"), cx))
+                .unwrap_or(0)
+                .clamp(0, gross);
+            subtotal += gross - discount;
+        }
+        let requested_order_discount =
+            parse_money_cents(&self.text("quote_order_discount", cx)).unwrap_or(0).max(0);
+        let order_discount = if warranty_free {
+            subtotal
+        } else {
+            requested_order_discount.min(subtotal)
+        };
+        let total = (subtotal - order_discount).max(0);
+        let total_discount = (gross_total - total).max(0);
+        let total_label = if warranty_free {
+            "质保免单 · 应收 ¥0.00".to_string()
+        } else if total_discount > 0 {
+            format!(
+                "已优惠 {} · 应收 {}",
+                fmt_money(total_discount),
+                fmt_money(total)
+            )
+        } else {
+            format!("报价合计 {}", fmt_money(total))
+        };
         let footer = h_flex()
             .w_full()
             .items_center()
             .gap(px(8.))
             .child(
-                Label::new(format!("报价合计 {}", fmt_money(total)))
+                Label::new(total_label)
                     .text_size(px(TEXT_BODY))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.primary),
@@ -767,6 +857,7 @@ impl App {
                     .label("保存报价")
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let mut items: Vec<QuoteItem> = Vec::new();
+                        let mut line_discounts: Vec<Cents> = Vec::new();
                         let mut error: Option<String> = None;
                         for (i, r) in this.repair.quote_rows.iter().enumerate() {
                             let name = this.text(&format!("quote_name_{i}"), cx).trim().to_string();
@@ -786,6 +877,24 @@ impl App {
                                 error = Some(format!("第 {} 行报价单价不能为负", i + 1));
                                 break;
                             }
+                            let discount_text = this.text(&format!("quote_disc_{i}"), cx);
+                            let discount_value = if discount_text.trim().is_empty() {
+                                Some(0)
+                            } else {
+                                parse_money_cents(&discount_text)
+                            };
+                            let Some(line_discount) = discount_value else {
+                                error = Some(format!("第 {} 行优惠金额格式不正确", i + 1));
+                                break;
+                            };
+                            if line_discount < 0 {
+                                error = Some(format!("第 {} 行优惠金额不能为负", i + 1));
+                                break;
+                            }
+                            if line_discount > unit_price.saturating_mul(r.qty) {
+                                error = Some(format!("第 {} 行优惠金额不能超过该项小计", i + 1));
+                                break;
+                            }
                             let labor = r.is_labor || name.contains("工时");
                             items.push(QuoteItem {
                                 part_id: if labor { None } else { r.part_id.clone() },
@@ -794,6 +903,7 @@ impl App {
                                 qty: r.qty,
                                 unit_price,
                             });
+                            line_discounts.push(line_discount);
                         }
                         if error.is_none() && items.is_empty() {
                             error = Some("请至少填写一条报价明细".into());
@@ -803,8 +913,45 @@ impl App {
                             cx.notify();
                             return;
                         }
+                        let order_discount_value = if warranty_free {
+                            0
+                        } else {
+                            let text = this.text("quote_order_discount", cx);
+                            let parsed = if text.trim().is_empty() {
+                                Some(0)
+                            } else {
+                                parse_money_cents(&text)
+                            };
+                            let Some(value) = parsed else {
+                                this.toast.error("整单优惠金额格式不正确，请输入如 10 或 10.50");
+                                cx.notify();
+                                return;
+                            };
+                            if value < 0 {
+                                this.toast.error("整单优惠不能为负");
+                                cx.notify();
+                                return;
+                            }
+                            let after_lines: Cents = items
+                                .iter()
+                                .zip(line_discounts.iter())
+                                .map(|(item, d)| item.qty.saturating_mul(item.unit_price) - *d)
+                                .sum();
+                            if value > after_lines {
+                                this.toast.error("整单优惠不能超过折后小计");
+                                cx.notify();
+                                return;
+                            }
+                            value
+                        };
                         if let (Some(auth), Some(id)) = (this.session.auth.clone(), id.clone()) {
-                            this.send(Task::SetQuote { auth, id, items });
+                            this.send(Task::SetQuote {
+                                auth,
+                                id,
+                                items,
+                                line_discounts,
+                                order_discount: order_discount_value,
+                            });
                             this.repair.show_quote = false;
                             this.repair.show_quote_part_picker = false;
                             this.repair.show_quote_project_picker = false;

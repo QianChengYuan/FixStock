@@ -118,9 +118,21 @@ impl App {
                     .text_size(px(TEXT_AUX)).text_color(p.muted),
             )
             .child(Label::new("费用明细（报价）").text_size(px(TEXT_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(p.text));
-        for (name, qty, price, _, _) in &d.quote {
+        for (name, qty, price, _, _, discount) in &d.quote {
+            let net = price.saturating_mul(*qty) - *discount;
             body = body.child(
-                Label::new(format!("{} ×{} 小计 {}", name, qty, fmt_money(*price * *qty)))
+                Label::new(if *discount > 0 {
+                    format!(
+                        "{} ×{} 原价 {} · 优惠 {} · 小计 {}",
+                        name,
+                        qty,
+                        fmt_money(*price * *qty),
+                        fmt_money(*discount),
+                        fmt_money(net)
+                    )
+                } else {
+                    format!("{} ×{} 小计 {}", name, qty, fmt_money(net))
+                })
                     .text_size(px(TEXT_AUX)).text_color(p.text),
             );
         }
@@ -133,11 +145,28 @@ impl App {
         }
         body = body.child(
             Label::new(format!(
-                "报价 {} · 应收 {} · 已收 {} · 成本 {} · 定金 {}",
-                fmt_money(d.quoted_fee), fmt_money(d.final_fee), fmt_money(d.paid), fmt_money(d.parts_cost), fmt_money(d.deposit)
+                "报价 {} · 优惠 {} · 应收 {} · 已收 {} · 成本 {} · 定金 {}",
+                fmt_money(d.quoted_fee), fmt_money(d.quote_discount), fmt_money(d.final_fee), fmt_money(d.paid), fmt_money(d.parts_cost), fmt_money(d.deposit)
             ))
             .text_size(px(TEXT_BODY)).text_color(p.primary),
         );
+        if d.warranty_free {
+            body = body.child(
+                Label::new(format!(
+                    "质保期内返修免单{}{}",
+                    d.parent_order_no
+                        .as_ref()
+                        .map(|no| format!(" · 原工单 {no}"))
+                        .unwrap_or_default(),
+                    d.parent_warranty_end
+                        .as_ref()
+                        .map(|end| format!(" · 原质保至 {}", end.chars().take(10).collect::<String>()))
+                        .unwrap_or_default()
+                ))
+                .text_size(px(TEXT_AUX))
+                .text_color(p.success),
+            );
+        }
         body = body.child(Label::new("状态日志").text_size(px(TEXT_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(p.text));
         for (from, to, note) in &d.logs {
             let from_label = if from.is_empty() {

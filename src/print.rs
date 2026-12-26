@@ -6,7 +6,10 @@ use std::path::PathBuf;
 
 use rusqlite::Connection;
 use crate::db::SqlitePool;
-use crate::domain::{fmt_money, AuthContext, PrintDocument, PrintReady, RepairDetail, SaleDetail, StoreSettings};
+use crate::domain::{
+    fmt_money, AuthContext, Cents, PaymentRow, PrintDocument, PrintPreview, PrintPreviewTable,
+    PrintReady, RepairDetail, SaleDetail, StoreSettings,
+};
 use crate::error::{ensure, AppError, Result};
 use crate::service;
 
@@ -311,23 +314,69 @@ fn kv_html(rows: &[(&str, String)]) -> String {
 
 fn quote_rows_html(detail: &RepairDetail) -> String {
     let mut html = String::from(
-        "<table><thead><tr><th>维修 / 配件项目</th><th class=\"num\">数量</th><th class=\"num\">单价</th><th class=\"num\">小计</th></tr></thead><tbody>",
+        "<table><thead><tr><th>维修 / 配件项目</th><th class=\"num\">数量</th><th class=\"num\">单价</th><th class=\"num\">小计</th><th class=\"num\">优惠</th></tr></thead><tbody>",
     );
     if detail.quote.is_empty() {
-        html.push_str("<tr><td colspan=\"4\">暂未报价，费用以实际检测后确认为准。</td></tr>");
+        html.push_str("<tr><td colspan=\"5\">暂未报价，费用以实际检测后确认为准。</td></tr>");
     } else {
-        for (name, qty, price, _, _) in &detail.quote {
+        for (name, qty, price, _, _, discount) in &detail.quote {
+            let amount = price.saturating_mul(*qty);
+            let net = (amount - discount).max(0);
             let _ = write!(
                 html,
-                "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
+                "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
                 esc(name),
                 qty,
                 money(*price),
-                money(price.saturating_mul(*qty))
+                money(net),
+                if *discount > 0 { format!("-{}", money(*discount)) } else { "—".to_string() }
             );
         }
     }
     html.push_str("</tbody></table>");
+    html
+}
+
+/// 组装报价汇总行：项目原价、明细/整单优惠与最终应收。
+fn quote_totals_html(detail: &RepairDetail) -> String {
+    let gross: Cents = detail.quote.iter().map(|(_, qty, price, _, _, _)| price.saturating_mul(*qty)).sum();
+    let line_discount: Cents = detail.quote.iter().map(|(_, _, _, _, _, discount)| *discount).sum();
+    let after_lines = (gross - line_discount).max(0);
+    let order_discount = (after_lines - detail.quoted_fee).max(0);
+    let mut html = String::new();
+    if line_discount > 0 || order_discount > 0 || detail.warranty_free {
+        let _ = write!(
+            html,
+            "<div class=\"row\"><span>项目小计</span><span>{}</span></div>",
+            money(gross)
+        );
+        if line_discount > 0 {
+            let _ = write!(
+                html,
+                "<div class=\"row\"><span>明细优惠</span><span>-{}</span></div>",
+                money(line_discount)
+            );
+        }
+        if detail.warranty_free || order_discount > 0 {
+            let _ = write!(
+                html,
+                "<div class=\"row\"><span>{}</span><span>-{}</span></div>",
+                if detail.warranty_free { "质保免单" } else { "整单优惠" },
+                money(order_discount)
+            );
+        }
+        let _ = write!(
+            html,
+            "<div class=\"row grand\"><span>应收合计</span><span>{}</span></div>",
+            money(detail.quoted_fee)
+        );
+    } else {
+        let _ = write!(
+            html,
+            "<div class=\"row grand\"><span>报价合计</span><span>{}</span></div>",
+            money(detail.quoted_fee)
+        );
+    }
     html
 }
 
@@ -364,23 +413,28 @@ fn repair_quote_body(detail: &RepairDetail, meta: &RepairPrintMeta, settings: &S
         ("故障描述", if detail.fault_desc.trim().is_empty() { "—".into() } else { detail.fault_desc.clone() }),
         ("状态", detail.status.label().to_string()),
     ]);
-    let total = if detail.quoted_fee > 0 {
-        detail.quoted_fee
+    let warranty_note = if detail.warranty_free {
+        format!(
+            "<div class=\"note\"><strong>质保期内返修免单</strong>{}</div>",
+            detail
+                .parent_order_no
+                .as_ref()
+                .map(|no| format!(" · 原工单 {}", esc(no)))
+                .unwrap_or_default()
+        )
     } else {
-        detail
-            .quote
-            .iter()
-            .map(|(_, qty, price, _, _)| price.saturating_mul(*qty))
-            .sum()
+        String::new()
     };
     format!(
         "{kv}\
          <div class=\"rule\"></div>\
          {rows}\
-         <div class=\"totals\"><div class=\"row grand\"><span>报价合计</span><span>{total}</span></div></div>\
+         <div class=\"totals\">{totals}</div>\
+         {warranty_note}\
          <div class=\"note\">质保条款：{terms}<br/>说明：本报价单为检测后确认的维修项目与费用；维修中如发现其他故障，将另行与您确认后再处理。客户确认报价并同意维修后，方开始领料与维修。</div>\
          <div class=\"sign\"><span>客户确认签字：</span><span>门店经办人：</span><span>确认日期：　　-　　-　　</span></div>",
-        total = money(total),
+        totals = quote_totals_html(detail),
+        warranty_note = warranty_note,
         rows = quote_rows_html(detail),
         terms = esc(&settings.warranty_terms),
     )
@@ -432,7 +486,7 @@ fn repair_pickup_body(detail: &RepairDetail, meta: &RepairPrintMeta, settings: &
          <div class=\"rule\"></div>\
          {rows}\
          <div class=\"totals\">\
-           <div class=\"row\"><span>应收合计</span><span>{receivable}</span></div>\
+           {quote_totals}\
            <div class=\"row\"><span>已收净额</span><span>{paid}</span></div>\
            <div class=\"row grand\"><span>待收余额</span><span>{due}</span></div>\
          </div>\
@@ -440,9 +494,9 @@ fn repair_pickup_body(detail: &RepairDetail, meta: &RepairPrintMeta, settings: &
          {warranty}\
          <div class=\"note\">请在取机时当面检查设备外观、功能及配件；确认无误后签字。质保范围以门店质保条款为准，人为损坏、进水、私自拆修不在质保范围内。</div>\
          <div class=\"sign\"><span>客户签字：</span><span>取机日期：　　-　　-　　</span><span>门店经办人：</span></div>",
-        receivable = money(receivable),
         paid = money(detail.paid),
         due = money(due),
+        quote_totals = quote_totals_html(detail),
         rows = quote_rows_html(detail),
         payments = payments_html,
         warranty = warranty,
@@ -538,7 +592,218 @@ fn sale_receipt_body(detail: &SaleDetail, settings: &StoreSettings) -> String {
     html
 }
 
-/// 生成打印 HTML 到当前数据库旁的 `prints/` 目录，不直接打开浏览器。
+fn preview_optional(value: &str) -> String {
+    if value.trim().is_empty() { "—".into() } else { value.to_string() }
+}
+
+fn preview_store(settings: &StoreSettings, thermal: bool, title: &str, subtitle: String) -> PrintPreview {
+    PrintPreview {
+        title: title.to_string(),
+        subtitle,
+        thermal,
+        store_name: if settings.store_name.trim().is_empty() { "FixStock 手机维修".into() } else { settings.store_name.clone() },
+        store_phone: settings.store_phone.trim().to_string(),
+        store_address: settings.store_address.trim().to_string(),
+        ..Default::default()
+    }
+}
+
+fn preview_repair_fields(detail: &RepairDetail, meta: &RepairPrintMeta, with_status: bool) -> Vec<(String, String)> {
+    let mut fields = vec![
+        ("登记时间".to_string(), fmt_time(&meta.created_at)),
+        ("客户姓名".to_string(), detail.customer.clone()),
+        ("联系电话".to_string(), preview_optional(&meta.phone)),
+        ("送修设备".to_string(), preview_optional(&detail.device)),
+        ("IMEI / 序列号".to_string(), preview_optional(&meta.imei)),
+        ("故障描述".to_string(), preview_optional(&detail.fault_desc)),
+    ];
+    if with_status {
+        fields.push(("状态".to_string(), detail.status.label().to_string()));
+    }
+    fields
+}
+
+fn preview_repair_table(detail: &RepairDetail) -> PrintPreviewTable {
+    let columns = vec!["项目".into(), "数量".into(), "单价".into(), "优惠".into(), "小计".into()];
+    let rows = if detail.quote.is_empty() {
+        vec![vec!["暂未报价，费用以实际检测后确认为准。".into(), String::new(), String::new(), String::new(), String::new()]]
+    } else {
+        detail.quote.iter().map(|(name, qty, price, _, _, discount)| {
+            let gross = price.saturating_mul(*qty);
+            let net = (gross - *discount).max(0);
+            vec![
+                name.clone(),
+                qty.to_string(),
+                money(*price),
+                if *discount > 0 { format!("-{}", money(*discount)) } else { "—".into() },
+                money(net),
+            ]
+        }).collect()
+    };
+    PrintPreviewTable { columns, rows }
+}
+
+fn preview_quote_summary(detail: &RepairDetail) -> Vec<(String, String, bool)> {
+    let gross: Cents = detail.quote.iter().map(|(_, qty, price, _, _, _)| price.saturating_mul(*qty)).sum();
+    let line_discount: Cents = detail.quote.iter().map(|(_, _, _, _, _, discount)| *discount).sum();
+    let after_lines = (gross - line_discount).max(0);
+    let order_discount = (after_lines - detail.quoted_fee).max(0);
+    if line_discount > 0 || order_discount > 0 || detail.warranty_free {
+        let mut rows = vec![("项目小计".to_string(), money(gross), false)];
+        if line_discount > 0 {
+            rows.push(("明细优惠".into(), format!("-{}", money(line_discount)), false));
+        }
+        if detail.warranty_free || order_discount > 0 {
+            rows.push((
+                if detail.warranty_free { "质保免单" } else { "整单优惠" }.into(),
+                format!("-{}", money(order_discount)),
+                false,
+            ));
+        }
+        rows.push(("应收合计".into(), money(detail.quoted_fee), true));
+        rows
+    } else {
+        vec![("报价合计".into(), money(detail.quoted_fee), true)]
+    }
+}
+
+fn preview_payments(payments: &[PaymentRow], with_time: bool) -> Option<PrintPreviewTable> {
+    if payments.is_empty() {
+        return None;
+    }
+    let mut columns = vec!["收退款记录".to_string(), "方式".to_string(), "金额".to_string()];
+    if with_time {
+        columns.push("时间".into());
+    }
+    let rows = payments.iter().map(|p| {
+        let kind = if p.amount < 0 || p.kind == "refund" { "退款" } else if p.kind == "deposit" { "定金" } else { "收款" };
+        let mut row = vec![kind.to_string(), payment_method_label(&p.method), money(p.amount)];
+        if with_time {
+            row.push(fmt_time(&p.created_at));
+        }
+        row
+    }).collect();
+    Some(PrintPreviewTable { columns, rows })
+}
+
+fn preview_intake(detail: &RepairDetail, meta: &RepairPrintMeta, settings: &StoreSettings) -> PrintPreview {
+    let mut preview = preview_store(
+        settings,
+        false,
+        "维修接机单",
+        format!("单号 {} · 请妥善保管", detail.order_no),
+    );
+    preview.fields = preview_repair_fields(detail, meta, true);
+    preview.fields.push(("送修渠道".into(), "到店".into()));
+    preview.fields.push(("服务条款".into(), settings.warranty_terms.clone()));
+    preview.notes = vec![
+        "1. 请妥善保管本接机单，取机时凭单号或本凭证办理。".into(),
+        "2. 设备内数据请自行提前备份，维修过程可能涉及恢复出厂或清空数据。".into(),
+        "3. 检测报价经您确认后再行维修；不维修时请及时取回设备。".into(),
+    ];
+    preview.signatures = vec!["客户签字".into(), "接机人".into(), "日期".into()];
+    preview
+}
+
+fn preview_quote(detail: &RepairDetail, meta: &RepairPrintMeta, settings: &StoreSettings) -> PrintPreview {
+    let mut preview = preview_store(
+        settings,
+        false,
+        "维修报价单",
+        format!("单号 {} · 客户确认后开始维修", detail.order_no),
+    );
+    preview.fields = preview_repair_fields(detail, meta, true);
+    preview.tables.push(preview_repair_table(detail));
+    preview.summary = preview_quote_summary(detail);
+    if detail.warranty_free {
+        let linked = detail.parent_order_no.as_ref().map(|no| format!("原工单 {no} · ")).unwrap_or_default();
+        preview.notes.push(format!("{linked}质保期内返修免单，本单应收为 0 元。"));
+    }
+    preview.notes.push(format!("质保条款：{}", settings.warranty_terms));
+    preview.notes.push("说明：本报价单为检测后确认的维修项目与费用；维修中如发现其他故障，将另行与您确认后再处理。客户确认报价并同意维修后，方开始领料与维修。".into());
+    preview.signatures = vec!["客户确认签字".into(), "门店经办人".into(), "确认日期".into()];
+    preview
+}
+
+fn preview_pickup(detail: &RepairDetail, meta: &RepairPrintMeta, settings: &StoreSettings) -> PrintPreview {
+    let mut preview = preview_store(
+        settings,
+        false,
+        "维修取机单 / 质保凭证",
+        format!("单号 {} · 请签字确认取机", detail.order_no),
+    );
+    preview.fields = preview_repair_fields(detail, meta, true);
+    preview.tables.push(preview_repair_table(detail));
+    let mut summary = preview_quote_summary(detail);
+    summary.push(("已收净额".into(), money(detail.paid), false));
+    summary.push(("待收余额".into(), money((detail.quoted_fee.max(detail.final_fee) - detail.paid).max(0)), true));
+    preview.summary = summary;
+    if let Some(table) = preview_payments(&detail.payments, true) {
+        preview.tables.push(table);
+    }
+    match &detail.warranty_end {
+        Some(end) if !end.trim().is_empty() => {
+            preview.notes.push(format!("质保有效期至：{}", fmt_time(end)));
+            preview.notes.push(format!("质保条款：{}", settings.warranty_terms));
+        }
+        _ => {
+            preview.notes.push(format!("质保说明：质保条款为「{}」；质保起止时间以确认取机后的系统记录为准。", settings.warranty_terms));
+        }
+    }
+    preview.notes.push("请在取机时当面检查设备外观、功能及配件；确认无误后签字。质保范围以门店质保条款为准，人为损坏、进水、私自拆修不在质保范围内。".into());
+    preview.signatures = vec!["客户签字".into(), "取机日期".into(), "门店经办人".into()];
+    preview
+}
+
+fn preview_sale(detail: &SaleDetail, settings: &StoreSettings) -> PrintPreview {
+    let mut preview = preview_store(
+        settings,
+        true,
+        "零售收据",
+        format!("单号 {} · {}", detail.order_no, fmt_time(&detail.created_at)),
+    );
+    preview.fields = vec![
+        ("单号".into(), detail.order_no.clone()),
+        ("时间".into(), fmt_time(&detail.created_at)),
+        ("客户".into(), detail.customer.clone()),
+        ("状态".into(), sale_status_label(&detail.status).to_string()),
+    ];
+    let rows = detail.items.iter().map(|item| {
+        let name = if item.returned_qty > 0 {
+            format!("{} 已退{}", item.name, item.returned_qty)
+        } else {
+            item.name.clone()
+        };
+        vec![
+            name,
+            item.qty.to_string(),
+            money(item.unit_price),
+            money(item.unit_price.saturating_mul(item.qty.saturating_sub(item.returned_qty))),
+        ]
+    }).collect();
+    preview.tables.push(PrintPreviewTable {
+        columns: vec!["商品".into(), "数量".into(), "单价".into(), "小计".into()],
+        rows,
+    });
+    let subtotal: Cents = detail.items.iter().map(|i| i.unit_price.saturating_mul(i.qty)).sum();
+    preview.summary = vec![
+        ("商品合计".into(), money(subtotal), false),
+        ("优惠".into(), format!("-{}", money(detail.discount)), false),
+        ("应收合计".into(), money(detail.total), true),
+        ("已收净额".into(), money(detail.paid), false),
+    ];
+    if let Some(table) = preview_payments(&detail.payments, false) {
+        preview.tables.push(table);
+    }
+    preview.notes.push("感谢惠顾，请妥善保管本收据作为售后凭证。".into());
+    if !settings.store_phone.trim().is_empty() {
+        preview.notes.push(format!("门店电话：{}", settings.store_phone.trim()));
+    }
+    preview
+}
+
+/// 生成打印 HTML 到当前数据库旁的 `prints/` 目录，并返回应用内预览数据；
+/// 不在此处打开浏览器，仅在用户明确点击「打开系统打印」后才调起外部预览。
 pub fn prepare_print(
     pool: &SqlitePool,
     auth: &AuthContext,
@@ -548,10 +813,11 @@ pub fn prepare_print(
     let _ = auth;
     let dir = prints_dir(pool)?;
     std::fs::create_dir_all(&dir)?;
-    let (file_stem, html, title) = match doc {
+    let (file_stem, html, title, preview) = match doc {
         PrintDocument::RepairIntake(id) => {
             let detail = service::repair_detail(pool, auth, id)?;
             let meta = repair_meta(pool, &detail.id);
+            let preview = preview_intake(&detail, &meta, settings);
             let html = page_shell(
                 settings,
                 "维修接机单",
@@ -559,11 +825,12 @@ pub fn prepare_print(
                 &repair_intake_body(&detail, &meta, settings),
                 false,
             );
-            (format!("repair-intake-{}", detail.order_no), html, "维修接机单")
+            (format!("repair-intake-{}", detail.order_no), html, "维修接机单", preview)
         }
         PrintDocument::RepairQuote(id) => {
             let detail = service::repair_detail(pool, auth, id)?;
             let meta = repair_meta(pool, &detail.id);
+            let preview = preview_quote(&detail, &meta, settings);
             let html = page_shell(
                 settings,
                 "维修报价单",
@@ -571,11 +838,12 @@ pub fn prepare_print(
                 &repair_quote_body(&detail, &meta, settings),
                 false,
             );
-            (format!("repair-quote-{}", detail.order_no), html, "维修报价单")
+            (format!("repair-quote-{}", detail.order_no), html, "维修报价单", preview)
         }
         PrintDocument::RepairPickup(id) => {
             let detail = service::repair_detail(pool, auth, id)?;
             let meta = repair_meta(pool, &detail.id);
+            let preview = preview_pickup(&detail, &meta, settings);
             let html = page_shell(
                 settings,
                 "维修取机单 / 质保凭证",
@@ -583,10 +851,11 @@ pub fn prepare_print(
                 &repair_pickup_body(&detail, &meta, settings),
                 false,
             );
-            (format!("repair-pickup-{}", detail.order_no), html, "维修取机单")
+            (format!("repair-pickup-{}", detail.order_no), html, "维修取机单", preview)
         }
         PrintDocument::SaleReceipt(id) => {
             let detail = service::sale_detail(pool, auth, id)?;
+            let preview = preview_sale(&detail, settings);
             let html = page_shell(
                 settings,
                 "零售收据",
@@ -594,7 +863,7 @@ pub fn prepare_print(
                 &sale_receipt_body(&detail, settings),
                 true,
             );
-            (format!("sale-receipt-{}", detail.order_no), html, "零售收据")
+            (format!("sale-receipt-{}", detail.order_no), html, "零售收据", preview)
         }
     };
     let safe: String = file_stem
@@ -603,7 +872,7 @@ pub fn prepare_print(
         .collect();
     let path = dir.join(format!("{safe}.html"));
     std::fs::write(&path, html)?;
-    Ok(PrintReady { title: title.to_string(), path: path.display().to_string() })
+    Ok(PrintReady { title: title.to_string(), path: path.display().to_string(), preview })
 }
 
 pub(crate) fn ensure_print_path(path: &str) -> Result<()> {

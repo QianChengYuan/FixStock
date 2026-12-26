@@ -2542,6 +2542,48 @@ fn print_documents_render_business_data_and_store_header() {
     )
     .is_err());
 
+    // 应用内预览与 HTML 同源同数据：A4/热敏标记、字段、明细表、汇总都能直接渲染。
+    assert_eq!(intake.preview.title, "维修接机单");
+    assert!(!intake.preview.thermal);
+    assert_eq!(intake.preview.store_phone, "0755-1234567");
+    assert_eq!(intake.preview.store_address, "深圳市测试路 8 号");
+    assert!(intake
+        .preview
+        .fields
+        .iter()
+        .any(|(k, v)| k == "状态" && v == "已完成"));
+    assert!(intake
+        .preview
+        .fields
+        .iter()
+        .any(|(k, v)| k == "客户姓名" && v == "王<先生>"));
+    assert!(intake.preview.signatures.contains(&"客户签字".to_string()));
+    assert_eq!(quote.preview.title, "维修报价单");
+    assert!(!quote.preview.thermal);
+    // 报价明细：打印测试屏幕 380.00 + 工时费 60.00（历史 set_quote 兼容入口）。
+    assert_eq!(quote.preview.tables.len(), 1);
+    assert_eq!(quote.preview.tables[0].rows.len(), 2);
+    assert_eq!(quote.preview.summary.last().unwrap().1, "¥380.00");
+    assert_eq!(pickup.preview.title, "维修取机单 / 质保凭证");
+    assert!(pickup
+        .preview
+        .summary
+        .iter()
+        .any(|(k, v, _)| k == "待收余额" && v == "¥0.00"));
+    assert!(pickup
+        .preview
+        .notes
+        .iter()
+        .any(|n| n.contains("质保有效期至")));
+    assert_eq!(receipt.preview.title, "零售收据");
+    assert!(receipt.preview.thermal);
+    assert_eq!(receipt.preview.tables[0].rows.len(), 1);
+    assert_eq!(receipt.preview.tables[0].rows[0][0], "打印测试屏幕");
+    assert_eq!(receipt.preview.tables[0].rows[0][3], "¥320.00");
+    assert_eq!(receipt.preview.summary.last().unwrap().1, "¥300.00");
+    assert_eq!(receipt80.preview.title, "零售收据");
+    assert!(receipt80.preview.thermal);
+
     // 所有打印文件都落在当前数据库旁的 prints 目录，而不是软件安装目录。
     for ready in [&intake, &quote, &pickup, &receipt, &receipt80] {
         assert_eq!(
@@ -2551,5 +2593,193 @@ fn print_documents_render_business_data_and_store_header() {
         let _ = std::fs::remove_file(&ready.path);
     }
     let _ = std::fs::remove_file(logo_path);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn quote_discount_and_warranty_free_flow() {
+    let (pool, path) = test_pool();
+    let auth = admin(&pool);
+    let part = add_part(&pool, &auth, "DISC-001", 32000);
+    stock_in(&pool, &auth, &part, 5, 10000);
+    let model = service::list_models(&pool).unwrap().remove(0);
+    let order = service::create_repair(
+        &pool,
+        &auth,
+        &RepairDraft {
+            customer_name: "折扣客户".into(),
+            phone: "13800000011".into(),
+            model_id: model.id.clone(),
+            imei: "IMEI-DISC-001".into(),
+            fault_desc: "屏幕碎裂".into(),
+        },
+    )
+    .unwrap();
+    service::start_inspect(&pool, &auth, &order).unwrap();
+    let items = vec![
+        QuoteItem {
+            part_id: Some(part.clone()),
+            name: "折扣测试屏幕".into(),
+            qty: 1,
+            unit_price: 32000,
+            is_labor: false,
+        },
+        QuoteItem {
+            part_id: None,
+            name: "工时费".into(),
+            qty: 2,
+            unit_price: 5000,
+            is_labor: true,
+        },
+    ];
+    // 原价 420；行优惠 20；整单优惠 30；应收 370。
+    service::set_quote_discounted(&pool, &auth, &order, &items, &[2000, 0], 3000).unwrap();
+    let detail = service::repair_detail(&pool, &auth, &order).unwrap();
+    assert_eq!(detail.quoted_fee, 37000);
+    assert_eq!(detail.quote_discount, 3000);
+    assert_eq!(detail.quote[0].5, 2000);
+    assert_eq!(detail.quote[1].5, 0);
+    assert!(!detail.warranty_free);
+    // 超过折后小计或负数优惠在服务层也必须拒绝，且原报价不变。
+    assert!(service::set_quote_discounted(&pool, &auth, &order, &items, &[0, 0], 999999).is_err());
+    assert!(service::set_quote_discounted(&pool, &auth, &order, &items, &[32001, 0], 0).is_err());
+    assert!(service::set_quote_discounted(&pool, &auth, &order, &items, &[0, 0], -1).is_err());
+    assert_eq!(service::repair_detail(&pool, &auth, &order).unwrap().quoted_fee, 37000);
+    // 列表在待确认报价阶段也显示折后金额，而不是原价或 0。
+    let row = service::list_repairs(&pool, &auth, "", None)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == order)
+        .unwrap();
+    assert_eq!(row.display_fee(), 37000);
+    // 打印 HTML 与原生预览都包含优惠信息及折后应收。
+    let loaded = service::load_settings(&pool).unwrap();
+    let quote = fixstock::print::prepare_print(
+        &pool,
+        &auth,
+        &loaded,
+        &PrintDocument::RepairQuote(order.clone()),
+    )
+    .unwrap();
+    let html = std::fs::read_to_string(&quote.path).unwrap();
+    assert!(html.contains("明细优惠") && html.contains("-¥20.00"));
+    assert!(html.contains("整单优惠") && html.contains("-¥30.00"));
+    assert!(html.contains("¥370.00"));
+    assert!(quote
+        .preview
+        .summary
+        .iter()
+        .any(|(k, v, _)| k == "明细优惠" && v == "-¥20.00"));
+    assert!(quote
+        .preview
+        .summary
+        .iter()
+        .any(|(k, v, _)| k == "整单优惠" && v == "-¥30.00"));
+    assert_eq!(quote.preview.summary.last().unwrap().1, "¥370.00");
+    let _ = std::fs::remove_file(&quote.path);
+
+    // 改价前已收定金不能超过折后应收。
+    let deposit_order = service::create_repair(
+        &pool,
+        &auth,
+        &RepairDraft {
+            customer_name: "定金客户".into(),
+            phone: "13800000012".into(),
+            model_id: model.id.clone(),
+            imei: "IMEI-DISC-002".into(),
+            fault_desc: "电池鼓包".into(),
+        },
+    )
+    .unwrap();
+    service::start_inspect(&pool, &auth, &deposit_order).unwrap();
+    service::add_deposit(&pool, &auth, &deposit_order, 10000, PaymentMethod::Wechat).unwrap();
+    let cheap = vec![QuoteItem {
+        part_id: None,
+        name: "工时费".into(),
+        qty: 1,
+        unit_price: 5000,
+        is_labor: true,
+    }];
+    assert!(service::set_quote_discounted(&pool, &auth, &deposit_order, &cheap, &[0], 0).is_err());
+    let valid = vec![QuoteItem {
+        part_id: None,
+        name: "工时费".into(),
+        qty: 1,
+        unit_price: 20000,
+        is_labor: true,
+    }];
+    service::set_quote_discounted(&pool, &auth, &deposit_order, &valid, &[0], 0).unwrap();
+    assert_eq!(service::repair_detail(&pool, &auth, &deposit_order).unwrap().quoted_fee, 20000);
+
+    service::confirm_quote(&pool, &auth, &order).unwrap();
+    service::finish_repair(&pool, &auth, &order, 37000).unwrap();
+    service::pay_repair(&pool, &auth, &order, 37000, PaymentMethod::Cash).unwrap();
+    service::pickup_repair(&pool, &auth, &order).unwrap();
+    let done = service::repair_detail(&pool, &auth, &order).unwrap();
+    assert!(done.warranty_end.is_some());
+    let original_no = done.order_no.clone();
+
+    // 同一设备在质保期内再次报修：自动关联原工单/质保，报价与完工应收均强制为 0。
+    let warranty_order = service::create_repair(
+        &pool,
+        &auth,
+        &RepairDraft {
+            customer_name: "折扣客户".into(),
+            phone: "13800000011".into(),
+            model_id: model.id.clone(),
+            imei: "IMEI-DISC-001".into(),
+            fault_desc: "质保期内返修".into(),
+        },
+    )
+    .unwrap();
+    let wd = service::repair_detail(&pool, &auth, &warranty_order).unwrap();
+    assert!(wd.warranty_free);
+    assert_eq!(wd.parent_order_no.as_deref(), Some(original_no.as_str()));
+    assert_eq!(wd.quoted_fee, 0);
+    assert_eq!(wd.paid, 0);
+    assert!(service::add_deposit(&pool, &auth, &warranty_order, 1000, PaymentMethod::Cash).is_err());
+    service::start_inspect(&pool, &auth, &warranty_order).unwrap();
+    let labor = vec![QuoteItem {
+        part_id: None,
+        name: "返修工时费".into(),
+        qty: 1,
+        unit_price: 5000,
+        is_labor: true,
+    }];
+    service::set_quote_discounted(&pool, &auth, &warranty_order, &labor, &[0], 0).unwrap();
+    let wq = service::repair_detail(&pool, &auth, &warranty_order).unwrap();
+    assert!(wq.warranty_free);
+    assert_eq!(wq.quoted_fee, 0);
+    assert_eq!(wq.quote_discount, 5000);
+    assert_eq!(wq.quote[0].5, 0);
+    // 质保返修报价单明确显示原工单与免单提示。
+    let free_quote = fixstock::print::prepare_print(
+        &pool,
+        &auth,
+        &loaded,
+        &PrintDocument::RepairQuote(warranty_order.clone()),
+    )
+    .unwrap();
+    let free_html = std::fs::read_to_string(&free_quote.path).unwrap();
+    assert!(free_html.contains("质保期内返修免单"));
+    assert!(free_html.contains(&original_no));
+    assert!(free_quote
+        .preview
+        .notes
+        .iter()
+        .any(|n| n.contains("质保期内返修免单") && n.contains(&original_no)));
+    let _ = std::fs::remove_file(&free_quote.path);
+    service::confirm_quote(&pool, &auth, &warranty_order).unwrap();
+    // 即使完工时手工填入金额，服务层仍强制 0。
+    service::finish_repair(&pool, &auth, &warranty_order, 50000).unwrap();
+    let wf = service::repair_detail(&pool, &auth, &warranty_order).unwrap();
+    assert_eq!(wf.final_fee, 0);
+    assert_eq!(wf.paid, 0);
+    assert!(service::pay_repair(&pool, &auth, &warranty_order, 100, PaymentMethod::Cash).is_err());
+    service::pickup_repair(&pool, &auth, &warranty_order).unwrap();
+    assert_eq!(
+        service::repair_detail(&pool, &auth, &warranty_order).unwrap().status,
+        RepairStatus::Done
+    );
     let _ = std::fs::remove_file(path);
 }

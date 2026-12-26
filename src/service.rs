@@ -875,18 +875,36 @@ pub fn create_repair(pool: &SqlitePool, auth: &AuthContext, draft: &RepairDraft)
     } else {
         None
     };
+    let now = now_str();
+    // 同一设备仍在历史质保期内：关联原工单与原质保单，整单标记为质保免单。
+    let active_warranty: Option<(String, String)> = tx
+        .query_row(
+            "SELECT w.id, w.order_id FROM warranties w
+             WHERE w.device_id=?1 AND w.start_at<=?2 AND w.end_at>=?2
+             ORDER BY w.end_at DESC, w.start_at DESC LIMIT 1",
+            params![device_id, &now],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (parent_order_id, warranty_id, warranty_free) = match active_warranty {
+        Some((wid, oid)) => (Some(oid), Some(wid), 1i64),
+        None => (None, None, 0i64),
+    };
     tx.execute(
-        "INSERT INTO repair_orders(id,order_no,customer_id,device_id,fault_desc,status,technician,serial_number,created_at,updated_at)
-         VALUES(?1,?2,?3,?4,?5,'pending',?6,?7,?8,?8)",
+        "INSERT INTO repair_orders(id,order_no,customer_id,device_id,parent_order_id,warranty_id,warranty_free,fault_desc,status,technician,serial_number,created_at,updated_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'pending',?9,?10,?11,?11)",
         params![
             id,
             no,
             customer_id,
             device_id,
+            parent_order_id,
+            warranty_id,
+            warranty_free,
             draft.fault_desc.trim(),
             technician,
             if imei.is_empty() { None } else { Some(imei) },
-            now_str()
+            &now
         ],
     )?;
     tx.execute(
@@ -1117,8 +1135,26 @@ pub fn set_quote(
     order_id: &str,
     items: &[QuoteItem],
 ) -> Result<()> {
+    let discounts = vec![0; items.len()];
+    set_quote_discounted(pool, auth, order_id, items, &discounts, 0)
+}
+
+/// 保存报价：支持逐项优惠和整单优惠；质保期内返修的工单自动按 0 元免单。
+pub fn set_quote_discounted(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    order_id: &str,
+    items: &[QuoteItem],
+    line_discounts: &[Cents],
+    order_discount: Cents,
+) -> Result<()> {
     auth.require(Permission::Quote)?;
     ensure(!items.is_empty(), "报价明细不能为空")?;
+    ensure(
+        line_discounts.len() == items.len(),
+        "报价明细与优惠数量不一致",
+    )?;
+    ensure(order_discount >= 0, "整单优惠不能为负")?;
     let mut conn = pool.get()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let status = repo::load_status(&tx, order_id)?;
@@ -1126,31 +1162,82 @@ pub fn set_quote(
         status == RepairStatus::Inspect || status == RepairStatus::Quoted,
         "仅检测中或待报价可修改报价",
     )?;
-    for it in items {
+    let net_paid = repair_net_paid(&tx, order_id)?;
+    for (idx, it) in items.iter().enumerate() {
         ensure(!it.name.trim().is_empty(), "报价项目名称必填")?;
         ensure(it.qty > 0, "报价数量必须大于 0")?;
         ensure(it.unit_price >= 0, "报价单价不能为负")?;
+        let gross = it.qty.saturating_mul(it.unit_price);
+        ensure(
+            line_discounts[idx] >= 0 && line_discounts[idx] <= gross,
+            &format!("第 {} 行优惠不能超过该项小计", idx + 1),
+        )?;
     }
+    let warranty_free: i64 = tx.query_row(
+        "SELECT COALESCE(warranty_free,0) FROM repair_orders WHERE id=?1",
+        [order_id],
+        |r| r.get(0),
+    )?;
     tx.execute(
         "DELETE FROM repair_quote_items WHERE order_id=?1",
         [order_id],
     )?;
-    let mut total = 0i64;
-    for it in items {
-        let amount = it.qty * it.unit_price;
-        total += amount;
+    let mut subtotal_after_lines = 0i64;
+    for (idx, it) in items.iter().enumerate() {
+        let gross = it.qty.saturating_mul(it.unit_price);
+        let line_discount = line_discounts[idx];
+        subtotal_after_lines += gross - line_discount;
         tx.execute(
-            "INSERT INTO repair_quote_items(id,order_id,item_type,part_id,name,qty,unit_price,discount) VALUES(?1,?2,?3,?4,?5,?6,?7,0)",
-            params![new_id(), order_id, if it.is_labor { "labor" } else { "part" }, it.part_id, it.name.trim(), it.qty, it.unit_price],
+            "INSERT INTO repair_quote_items(id,order_id,item_type,part_id,name,qty,unit_price,discount) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![new_id(), order_id, if it.is_labor { "labor" } else { "part" }, it.part_id, it.name.trim(), it.qty, it.unit_price, line_discount],
         )?;
     }
-    tx.execute(
-        "UPDATE repair_orders SET quoted_fee=?2, updated_at=?3 WHERE id=?1",
-        params![order_id, total, now_str()],
+    if warranty_free != 0 {
+        // 质保免单：保留原价明细，整单优惠等于折后小计，应收固定 0。
+        let effective_discount = subtotal_after_lines;
+        ensure(net_paid == 0, "该工单已有收款，请先退款后再调整为质保免单")?;
+        tx.execute(
+            "UPDATE repair_orders SET quoted_fee=0, quote_discount=?2, updated_at=?3 WHERE id=?1",
+            params![order_id, effective_discount, now_str()],
+        )?;
+        audit_quote_status(&tx, auth, order_id, status, "质保免单")?;
+        tx.commit()?;
+        return Ok(());
+    }
+    ensure(
+        order_discount <= subtotal_after_lines,
+        "整单优惠不能超过折后小计",
     )?;
+    let total = subtotal_after_lines - order_discount;
+    // 已收定金/部分款不能高于折后应收，避免出现负的待收余额。
+    ensure(
+        net_paid <= total,
+        "已收款项超过新报价应收，请先退款后再修改报价",
+    )?;
+    tx.execute(
+        "UPDATE repair_orders SET quoted_fee=?2, quote_discount=?3, updated_at=?4 WHERE id=?1",
+        params![order_id, total, order_discount, now_str()],
+    )?;
+    let detail = if order_discount > 0 {
+        format!("{} 元（整单优惠 {} 元）", total / 100, order_discount / 100)
+    } else {
+        format!("{} 元", total / 100)
+    };
+    audit_quote_status(&tx, auth, order_id, status, &detail)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn audit_quote_status(
+    tx: &rusqlite::Transaction,
+    auth: &AuthContext,
+    order_id: &str,
+    status: RepairStatus,
+    detail: &str,
+) -> Result<()> {
     if status == RepairStatus::Inspect {
         repo::set_status(
-            &tx,
+            tx,
             order_id,
             RepairStatus::Quoted,
             &auth.user_id,
@@ -1159,14 +1246,13 @@ pub fn set_quote(
         )?;
     }
     repo::audit(
-        &tx,
+        tx,
         &auth.user_id,
         "set_quote",
         "repair_orders",
         order_id,
-        &format!("{} 元", total),
+        detail,
     )?;
-    tx.commit()?;
     Ok(())
 }
 
@@ -1471,6 +1557,13 @@ pub fn finish_repair(
         status == RepairStatus::Repairing,
         "仅维修中的工单可完工",
     )?;
+    let warranty_free: i64 = tx.query_row(
+        "SELECT COALESCE(warranty_free,0) FROM repair_orders WHERE id=?1",
+        [order_id],
+        |r| r.get(0),
+    )?;
+    // 质保期内返修免单，完工应收固定为 0（忽略手工填写的金额）。
+    let final_fee = if warranty_free != 0 { 0 } else { final_fee };
     // 报价中关联了库存配件的项目，完工时自动出库并登记领料成本
     let mut quoted_parts: Vec<(String, i64)> = Vec::new();
     {
@@ -1602,6 +1695,12 @@ pub fn add_deposit(
         ),
         "当前工单状态不可收定金",
     )?;
+    let warranty_free: i64 = tx.query_row(
+        "SELECT COALESCE(warranty_free,0) FROM repair_orders WHERE id=?1",
+        [order_id],
+        |r| r.get(0),
+    )?;
+    ensure(warranty_free == 0, "质保免单工单无需收取定金")?;
     add_payment(
         &tx,
         "repair",
@@ -1825,7 +1924,7 @@ pub fn list_repairs(
     let status_str = status_filter
         .map(|s| s.as_str().to_string())
         .unwrap_or_default();
-    let sql = "SELECT r.id,r.order_no,COALESCE(c.name,''),COALESCE(m.brand||' '||m.name,''),COALESCE(d.imei,''),r.fault_desc,r.status,r.quoted_fee,r.final_fee,COALESCE(u.display_name,''),r.created_at
+    let sql = "SELECT r.id,r.order_no,COALESCE(c.name,''),COALESCE(m.brand||' '||m.name,''),COALESCE(d.imei,''),r.fault_desc,r.status,r.quoted_fee,r.final_fee,COALESCE(u.display_name,''),r.created_at,COALESCE(r.warranty_free,0)
                FROM repair_orders r LEFT JOIN customers c ON c.id=r.customer_id
                LEFT JOIN devices d ON d.id=r.device_id LEFT JOIN models m ON m.id=d.model_id
                LEFT JOIN users u ON u.id=r.technician
@@ -1848,6 +1947,7 @@ pub fn list_repairs(
             final_fee: r.get(8)?,
             technician_name: r.get(9)?,
             created_at: r.get(10)?,
+            warranty_free: r.get::<_, i64>(11)? != 0,
         })
     })?;
     rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -1863,7 +1963,7 @@ pub fn repair_detail(
     let conn = pool.get()?;
     let row = conn
         .query_row(
-            "SELECT r.order_no,COALESCE(c.name,''),COALESCE(m.brand||' '||m.name,''),r.status,r.fault_desc,r.quoted_fee,r.final_fee,r.parts_cost,r.deposit,r.technician
+            "SELECT r.order_no,COALESCE(c.name,''),COALESCE(m.brand||' '||m.name,''),r.status,r.fault_desc,r.quoted_fee,r.final_fee,r.parts_cost,r.deposit,r.technician,COALESCE(r.quote_discount,0),COALESCE(r.warranty_free,0),COALESCE(r.parent_order_id,'')
              FROM repair_orders r LEFT JOIN customers c ON c.id=r.customer_id LEFT JOIN devices d ON d.id=r.device_id LEFT JOIN models m ON m.id=d.model_id WHERE r.id=?1",
             [order_id],
             |r| {
@@ -1878,12 +1978,29 @@ pub fn repair_detail(
                     r.get::<_, Cents>(7)?,
                     r.get::<_, Cents>(8)?,
                     r.get::<_, Option<String>>(9)?,
+                    r.get::<_, Cents>(10)?,
+                    r.get::<_, i64>(11)?,
+                    r.get::<_, String>(12)?,
                 ))
             },
         )
         .optional()?
         .ok_or_else(|| AppError::msg("工单不存在"))?;
-    let (order_no, customer, device, status, fault, quoted, final_fee, parts_cost, deposit, technician) = row;
+    let (
+        order_no,
+        customer,
+        device,
+        status,
+        fault,
+        quoted,
+        final_fee,
+        parts_cost,
+        deposit,
+        technician,
+        quote_discount,
+        warranty_free,
+        parent_order_id,
+    ) = row;
     if auth.role == Role::Technician && technician.as_deref() != Some(auth.user_id.as_str()) {
         return Err(AppError::forbidden("仅可查看自己的工单"));
     }
@@ -1901,10 +2018,26 @@ pub fn repair_detail(
             |r| r.get(0),
         )
         .optional()?;
+    let (parent_order_no, parent_warranty_end) = if parent_order_id.trim().is_empty() {
+        (None, None)
+    } else {
+        let linked: Option<(String, String)> = conn
+            .query_row(
+                "SELECT r.order_no, COALESCE((SELECT end_at FROM warranties WHERE order_id=r.id),'')
+                 FROM repair_orders r WHERE r.id=?1",
+                [&parent_order_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match linked {
+            Some((no, end)) => (Some(no), if end.is_empty() { None } else { Some(end) }),
+            None => (None, None),
+        }
+    };
     let mut quote = Vec::new();
     {
         let mut s = conn.prepare(
-            "SELECT name,qty,unit_price,part_id,item_type FROM repair_quote_items WHERE order_id=?1 ORDER BY id",
+            "SELECT name,qty,unit_price,part_id,item_type,COALESCE(discount,0) FROM repair_quote_items WHERE order_id=?1 ORDER BY id",
         )?;
         for row in s.query_map([order_id], |r| {
             Ok((
@@ -1913,6 +2046,7 @@ pub fn repair_detail(
                 r.get::<_, Cents>(2)?,
                 r.get::<_, Option<String>>(3)?,
                 r.get::<_, String>(4)? == "labor",
+                r.get::<_, Cents>(5)?,
             ))
         })? {
             quote.push(row?);
@@ -1964,6 +2098,10 @@ pub fn repair_detail(
         fault_desc: fault,
         quoted_fee: quoted,
         final_fee,
+        quote_discount,
+        warranty_free: warranty_free != 0,
+        parent_order_no,
+        parent_warranty_end,
         parts_cost,
         deposit,
         paid,
@@ -4294,7 +4432,7 @@ pub fn dashboard(pool: &SqlitePool, auth: &AuthContext) -> Result<DashboardData>
         }
     }
     {
-        let mut s=conn.prepare("SELECT r.id,r.order_no,COALESCE(c.name,''),COALESCE(m.brand||' '||m.name,''),COALESCE(d.imei,''),r.fault_desc,r.status,r.quoted_fee,r.final_fee,COALESCE(u.display_name,''),r.created_at FROM repair_orders r LEFT JOIN customers c ON c.id=r.customer_id LEFT JOIN devices d ON d.id=r.device_id LEFT JOIN models m ON m.id=d.model_id LEFT JOIN users u ON u.id=r.technician ORDER BY r.created_at DESC LIMIT 8")?;
+        let mut s=conn.prepare("SELECT r.id,r.order_no,COALESCE(c.name,''),COALESCE(m.brand||' '||m.name,''),COALESCE(d.imei,''),r.fault_desc,r.status,r.quoted_fee,r.final_fee,COALESCE(u.display_name,''),r.created_at,COALESCE(r.warranty_free,0) FROM repair_orders r LEFT JOIN customers c ON c.id=r.customer_id LEFT JOIN devices d ON d.id=r.device_id LEFT JOIN models m ON m.id=d.model_id LEFT JOIN users u ON u.id=r.technician ORDER BY r.created_at DESC LIMIT 8")?;
         for row in s.query_map([], |r| {
             Ok(RepairRow {
                 id: r.get(0)?,
@@ -4308,6 +4446,7 @@ pub fn dashboard(pool: &SqlitePool, auth: &AuthContext) -> Result<DashboardData>
                 final_fee: r.get(8)?,
                 technician_name: r.get(9)?,
                 created_at: r.get(10)?,
+                warranty_free: r.get::<_, i64>(11)? != 0,
             })
         })? {
             d.recent_repairs.push(row?);
