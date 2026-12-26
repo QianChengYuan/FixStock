@@ -495,6 +495,20 @@ impl App {
             .w_full()
             .justify_end()
             .gap(px(8.))
+            .child({
+                let id = sid.clone();
+                Button::new("sale-print-receipt")
+                    .secondary()
+                    .label("打印小票")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let id = id.clone();
+                        this.with_auth(|a| Task::PrintDocument {
+                            auth: a.clone(),
+                            document: PrintDocument::SaleReceipt(id),
+                        });
+                        cx.notify();
+                    }))
+            })
             .child(
                 Button::new("sale-close")
                     .secondary()

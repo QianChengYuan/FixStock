@@ -435,6 +435,14 @@ pub struct StoreSettings {
     pub store_name: String,
     pub warranty_days: i64,
     pub warranty_terms: String,
+    /// 门店联系电话，打印在各类单据抬头。
+    pub store_phone: String,
+    /// 门店地址，打印在各类单据抬头。
+    pub store_address: String,
+    /// 小票 / 服务单 Logo 图片路径（PNG/JPG，可选）。
+    pub store_logo: String,
+    /// 热敏小票纸宽（毫米），仅支持 58 或 80。
+    pub paper_width: i64,
 }
 impl Default for StoreSettings {
     fn default() -> Self {
@@ -442,8 +450,38 @@ impl Default for StoreSettings {
             store_name: "FixStock 手机维修".into(),
             warranty_days: 90,
             warranty_terms: "保修 90 天".into(),
+            store_phone: String::new(),
+            store_address: String::new(),
+            store_logo: String::new(),
+            paper_width: 80,
         }
     }
+}
+
+/// 可打印的业务单据。参数为对应业务记录的主键。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrintDocument {
+    RepairIntake(String),
+    RepairQuote(String),
+    RepairPickup(String),
+    SaleReceipt(String),
+}
+
+impl PrintDocument {
+    pub fn title(&self) -> &'static str {
+        match self {
+            Self::RepairIntake(_) => "维修接机单",
+            Self::RepairQuote(_) => "维修报价单",
+            Self::RepairPickup(_) => "维修取机单 / 质保凭证",
+            Self::SaleReceipt(_) => "零售收据",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PrintReady {
+    pub title: String,
+    pub path: String,
 }
 #[derive(Clone, Debug)]
 pub struct StockMoveRow {

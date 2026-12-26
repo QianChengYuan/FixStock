@@ -176,6 +176,10 @@ pub enum Task {
     Backup {
         auth: AuthContext,
     },
+    PrintDocument {
+        auth: AuthContext,
+        document: PrintDocument,
+    },
     LoadDemoData {
         auth: AuthContext,
     },
@@ -587,6 +591,12 @@ fn handle(pool: &SqlitePool, task: Task) -> Result<ResultData> {
     Task::Backup { auth } => {
         auth.require(Permission::Backup)?;
         ResultData::Text(service::backup_now(pool)?)
+    }
+    Task::PrintDocument { auth, document } => {
+        let settings = service::load_settings(pool)?;
+        let ready = crate::print::prepare_print(pool, &auth, &settings, &document)?;
+        crate::print::launch_print_preview(&ready.path)?;
+        ResultData::Text(format!("{} 打印预览已生成并打开：{}", ready.title, ready.path))
     }
     Task::LoadDemoData { auth } => {
         service::load_demo_data(pool, &auth)?;

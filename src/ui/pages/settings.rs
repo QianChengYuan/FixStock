@@ -235,6 +235,15 @@ impl App {
             self.set_text("set_store", &self.data.settings.store_name, window, cx);
             self.set_text("set_days", &self.data.settings.warranty_days.to_string(), window, cx);
             self.set_text("set_terms", &self.data.settings.warranty_terms, window, cx);
+            self.set_text("set_phone", &self.data.settings.store_phone, window, cx);
+            self.set_text("set_address", &self.data.settings.store_address, window, cx);
+            self.set_text("set_logo", &self.data.settings.store_logo, window, cx);
+            self.set_text(
+                "set_paper",
+                if self.data.settings.paper_width == 58 { "58mm" } else { "80mm" },
+                window,
+                cx,
+            );
             let cur_dir = crate::db::data_dir().display().to_string();
             self.set_text("set_dbdir", &cur_dir, window, cx);
             self.settings_ui.settings_synced = true;
@@ -380,6 +389,55 @@ impl App {
                     .gap(px(6.))
                     .child(Label::new("质保条款").text_size(px(TEXT_AUX)).text_color(p.muted))
                     .child(self.input_el("set_terms")),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_end()
+                    .gap(px(12.))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap(px(6.))
+                            .child(Label::new("门店电话（打印抬头）").text_size(px(TEXT_AUX)).text_color(p.muted))
+                            .child(self.input_el("set_phone")),
+                    )
+                    .child(
+                        v_flex()
+                            .w(px(132.))
+                            .flex_shrink_0()
+                            .gap(px(6.))
+                            .child(Label::new("小票纸张").text_size(px(TEXT_AUX)).text_color(p.muted))
+                            .child(
+                                Button::new("set-paper-cycle")
+                                    .secondary()
+                                    .label(self.text("set_paper", cx))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let next = if this.text("set_paper", cx).starts_with("58") {
+                                            "80mm"
+                                        } else {
+                                            "58mm"
+                                        };
+                                        this.set_text("set_paper", next, window, cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap(px(6.))
+                    .child(Label::new("门店地址（打印抬头）").text_size(px(TEXT_AUX)).text_color(p.muted))
+                    .child(self.input_el("set_address")),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap(px(6.))
+                    .child(Label::new("Logo 图片路径（PNG/JPG，可选）").text_size(px(TEXT_AUX)).text_color(p.muted))
+                    .child(self.input_el("set_logo")),
             );
         let business = v_flex()
             .flex_1()
@@ -406,10 +464,19 @@ impl App {
                                 let store_name = this.text("set_store", cx).trim().to_string();
                                 let terms = this.text("set_terms", cx).trim().to_string();
                                 let days = this.text("set_days", cx).trim().to_string();
+                                let phone = this.text("set_phone", cx).trim().to_string();
+                                let address = this.text("set_address", cx).trim().to_string();
+                                let logo = this.text("set_logo", cx).trim().to_string();
+                                let paper = this.text("set_paper", cx);
+                                let paper_width = if paper.starts_with("58") { 58 } else { 80 };
                                 if store_name.is_empty() {
                                     this.toast.error("门店名称必填");
                                 } else if terms.is_empty() {
                                     this.toast.error("质保条款不能为空");
+                                } else if phone.chars().count() > 40 {
+                                    this.toast.error("门店电话不能超过 40 个字符");
+                                } else if address.chars().count() > 120 {
+                                    this.toast.error("门店地址不能超过 120 个字符");
                                 } else {
                                     match days.parse::<i64>() {
                                         Ok(warranty_days) if (1..=3650).contains(&warranty_days) => {
@@ -419,6 +486,10 @@ impl App {
                                                     store_name,
                                                     warranty_days,
                                                     warranty_terms: terms,
+                                                    store_phone: phone,
+                                                    store_address: address,
+                                                    store_logo: logo,
+                                                    paper_width,
                                                 },
                                             });
                                         }

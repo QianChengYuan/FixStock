@@ -151,19 +151,61 @@ impl App {
                     .text_size(px(TEXT_MICRO)).text_color(p.muted),
             );
         }
-        let footer = h_flex()
-            .w_full()
-            .justify_end()
-            .gap(px(8.))
-            .child(
-                Button::new("detail-close")
-                    .primary()
-                    .label("知道了")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.repair.detail_open = false;
+        let mut footer = h_flex().w_full().items_center().gap(px(8.)).child({
+            let id = d.id.clone();
+            Button::new("detail-print-intake")
+                .secondary()
+                .label("接机单")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let id = id.clone();
+                    this.with_auth(|a| Task::PrintDocument {
+                        auth: a.clone(),
+                        document: PrintDocument::RepairIntake(id),
+                    });
+                    cx.notify();
+                }))
+        });
+        if !d.quote.is_empty() {
+            let id = d.id.clone();
+            footer = footer.child(
+                Button::new("detail-print-quote")
+                    .secondary()
+                    .label("报价单")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let id = id.clone();
+                        this.with_auth(|a| Task::PrintDocument {
+                            auth: a.clone(),
+                            document: PrintDocument::RepairQuote(id),
+                        });
                         cx.notify();
                     })),
             );
+        }
+        if matches!(d.status, RepairStatus::Ready | RepairStatus::Done) {
+            let id = d.id.clone();
+            footer = footer.child(
+                Button::new("detail-print-pickup")
+                    .secondary()
+                    .label("取机单")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let id = id.clone();
+                        this.with_auth(|a| Task::PrintDocument {
+                            auth: a.clone(),
+                            document: PrintDocument::RepairPickup(id),
+                        });
+                        cx.notify();
+                    })),
+            );
+        }
+        footer = footer.child(div().flex_1()).child(
+            Button::new("detail-close")
+                .primary()
+                .label("知道了")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.repair.detail_open = false;
+                    cx.notify();
+                })),
+        );
         self.modal_frame(cx, &format!("工单 {}", d.order_no), "费用与状态记录", body, footer)
             .into_any_element()
     }

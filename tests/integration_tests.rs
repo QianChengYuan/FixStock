@@ -468,6 +468,10 @@ fn settings_passwords_and_users() {
         store_name: "测试门店".into(),
         warranty_days: 30,
         warranty_terms: "保修 30 天".into(),
+        store_phone: "0755-88886666".into(),
+        store_address: "深圳市南山区测试路 1 号".into(),
+        store_logo: String::new(),
+        paper_width: 80,
     };
     service::save_settings(&pool, &auth, &s).unwrap();
     let loaded = service::load_settings(&pool).unwrap();
@@ -841,6 +845,10 @@ fn repair_guards_reports_and_export() {
         store_name: "测试门店".into(),
         warranty_days: 30,
         warranty_terms: "保修 30 天".into(),
+        store_phone: String::new(),
+        store_address: String::new(),
+        store_logo: String::new(),
+        paper_width: 58,
     };
     service::save_settings(&pool, &auth, &s).unwrap();
     let part = add_part(&pool, &auth, "REP-001", 3200);
@@ -2344,5 +2352,204 @@ fn demo_data_and_selective_clear_flow() {
     assert_eq!(service::list_repairs(&pool, &auth, "", None).unwrap().len(), 3);
     assert_eq!(service::list_income_expenses(&pool, &auth).unwrap().len(), 3);
 
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn print_documents_render_business_data_and_store_header() {
+    let (pool, path) = test_pool();
+    let auth = admin(&pool);
+    let logo_path = path.with_extension("logo.png");
+    std::fs::write(&logo_path, include_bytes!("../assets/icon.png")).unwrap();
+    let settings = StoreSettings {
+        store_name: "打印<门店>&\"".into(),
+        warranty_days: 90,
+        warranty_terms: "非人为损坏保修 90 天".into(),
+        store_phone: "0755-1234567".into(),
+        store_address: "深圳市测试路 8 号".into(),
+        store_logo: logo_path.display().to_string(),
+        paper_width: 58,
+    };
+    service::save_settings(&pool, &auth, &settings).unwrap();
+    let loaded = service::load_settings(&pool).unwrap();
+    assert_eq!(loaded.store_phone, "0755-1234567");
+    assert_eq!(loaded.store_address, "深圳市测试路 8 号");
+    assert_eq!(loaded.paper_width, 58);
+    assert_eq!(loaded.store_logo, logo_path.display().to_string());
+
+    let part = add_part(&pool, &auth, "PRN-001", 32000);
+    stock_in(&pool, &auth, &part, 5, 10000);
+    let model = service::list_models(&pool).unwrap().remove(0);
+    let order = service::create_repair(
+        &pool,
+        &auth,
+        &RepairDraft {
+            customer_name: "王<先生>".into(),
+            phone: "13800000009".into(),
+            model_id: model.id,
+            imei: "IMEI-PRINT-001".into(),
+            fault_desc: "屏幕<碎裂>&闪烁".into(),
+        },
+    )
+    .unwrap();
+    service::start_inspect(&pool, &auth, &order).unwrap();
+    service::set_quote(
+        &pool,
+        &auth,
+        &order,
+        &[
+            QuoteItem {
+                part_id: Some(part.clone()),
+                name: "打印测试屏幕".into(),
+                qty: 1,
+                unit_price: 32000,
+                is_labor: false,
+            },
+            QuoteItem {
+                part_id: None,
+                name: "工时费".into(),
+                qty: 1,
+                unit_price: 6000,
+                is_labor: true,
+            },
+        ],
+    )
+    .unwrap();
+    service::confirm_quote(&pool, &auth, &order).unwrap();
+    service::consume_parts(
+        &pool,
+        &auth,
+        &order,
+        &[ConsumeItem {
+            part_id: part.clone(),
+            name: "打印测试屏幕".into(),
+            qty: 1,
+            charge_type: ChargeType::Normal,
+        }],
+    )
+    .unwrap();
+    service::finish_repair(&pool, &auth, &order, 38000).unwrap();
+    service::pay_repair(&pool, &auth, &order, 38000, PaymentMethod::Cash).unwrap();
+    service::pickup_repair(&pool, &auth, &order).unwrap();
+
+    let intake = fixstock::print::prepare_print(
+        &pool,
+        &auth,
+        &loaded,
+        &PrintDocument::RepairIntake(order.clone()),
+    )
+    .unwrap();
+    let intake_html = std::fs::read_to_string(&intake.path).unwrap();
+    assert!(intake.path.contains("repair-intake-"));
+    assert!(intake_html.contains("维修接机单"));
+    assert!(intake_html.contains("打印&lt;门店&gt;&amp;&quot;"));
+    assert!(intake_html.contains("0755-1234567"));
+    assert!(intake_html.contains("IMEI-PRINT-001"));
+    assert!(intake_html.contains("屏幕&lt;碎裂&gt;&amp;闪烁"));
+    assert!(intake_html.contains("data:image/png;base64,"));
+    assert!(!intake_html.contains("<script>alert"));
+
+    let quote = fixstock::print::prepare_print(
+        &pool,
+        &auth,
+        &loaded,
+        &PrintDocument::RepairQuote(order.clone()),
+    )
+    .unwrap();
+    let quote_html = std::fs::read_to_string(&quote.path).unwrap();
+    assert!(quote_html.contains("维修报价单"));
+    assert!(quote_html.contains("打印测试屏幕"));
+    assert!(quote_html.contains("¥380.00"));
+    assert!(quote_html.contains("客户确认签字"));
+    assert!(quote_html.contains("非人为损坏保修 90 天"));
+
+    let pickup = fixstock::print::prepare_print(
+        &pool,
+        &auth,
+        &loaded,
+        &PrintDocument::RepairPickup(order.clone()),
+    )
+    .unwrap();
+    let pickup_html = std::fs::read_to_string(&pickup.path).unwrap();
+    assert!(pickup_html.contains("维修取机单 / 质保凭证"));
+    assert!(pickup_html.contains("质保有效期至"));
+    assert!(pickup_html.contains("非人为损坏保修 90 天"));
+    assert!(pickup_html.contains("待收余额"));
+    assert!(pickup_html.contains("¥0.00"));
+
+    let sale = service::create_sale(
+        &pool,
+        &auth,
+        &[SaleItem {
+            part_id: part.clone(),
+            name: "打印测试屏幕".into(),
+            qty: 1,
+            unit_price: 32000,
+        }],
+        PaymentMethod::Wechat,
+        30000,
+        2000,
+        None,
+    )
+    .unwrap();
+    let receipt = fixstock::print::prepare_print(
+        &pool,
+        &auth,
+        &loaded,
+        &PrintDocument::SaleReceipt(sale),
+    )
+    .unwrap();
+    let receipt_html = std::fs::read_to_string(&receipt.path).unwrap();
+    assert!(receipt_html.contains("零售收据"));
+    assert!(receipt_html.contains("58mm auto"));
+    assert!(receipt_html.contains("打印测试屏幕"));
+    assert!(receipt_html.contains("¥300.00"));
+    assert!(receipt_html.contains("优惠"));
+    assert!(receipt_html.contains("微信"));
+    assert!(receipt_html.contains("class=\"sale-item\""));
+    assert!(receipt_html.contains("class=\"store-meta thermal-meta\""));
+    assert!(receipt_html.contains("电话：0755-1234567<br/>地址：深圳市测试路 8 号"));
+
+    // 销售小票属于收款查询权限，技师不应生成。
+    let tech = AuthContext {
+        user_id: auth.user_id.clone(),
+        username: auth.username.clone(),
+        role: Role::Technician,
+    };
+    let sale_id = service::list_sales(&pool, &auth).unwrap().remove(0).id;
+    // 纸张偏好也支持 80mm 热敏纸。
+    let mut wide = loaded.clone();
+    wide.paper_width = 80;
+    let receipt80 = fixstock::print::prepare_print(
+        &pool,
+        &auth,
+        &wide,
+        &PrintDocument::SaleReceipt(sale_id.clone()),
+    )
+    .unwrap();
+    let receipt80_html = std::fs::read_to_string(&receipt80.path).unwrap();
+    assert!(receipt80_html.contains("80mm auto"));
+    assert!(receipt80_html.contains("width: 74mm"));
+    assert!(receipt80_html.contains("class=\"sale-item\""));
+    for html in [&intake_html, &quote_html, &pickup_html, &receipt_html, &receipt80_html] {
+        assert!(!html.contains("¥¥"), "打印票据不应出现重复的人民币符号");
+    }
+    assert!(fixstock::print::prepare_print(
+        &pool,
+        &tech,
+        &loaded,
+        &PrintDocument::SaleReceipt(sale_id),
+    )
+    .is_err());
+
+    // 所有打印文件都落在当前数据库旁的 prints 目录，而不是软件安装目录。
+    for ready in [&intake, &quote, &pickup, &receipt, &receipt80] {
+        assert_eq!(
+            std::path::Path::new(&ready.path).parent().unwrap(),
+            path.parent().unwrap().join("prints")
+        );
+        let _ = std::fs::remove_file(&ready.path);
+    }
+    let _ = std::fs::remove_file(logo_path);
     let _ = std::fs::remove_file(path);
 }

@@ -266,6 +266,14 @@ pub fn load_settings(pool: &SqlitePool) -> Result<StoreSettings> {
         store_name: setting_get(&conn, "store_name", &d.store_name),
         warranty_days: days,
         warranty_terms: setting_get(&conn, "warranty_terms", &d.warranty_terms),
+        store_phone: setting_get(&conn, "store_phone", &d.store_phone),
+        store_address: setting_get(&conn, "store_address", &d.store_address),
+        store_logo: setting_get(&conn, "store_logo", &d.store_logo),
+        paper_width: setting_get(&conn, "paper_width", &d.paper_width.to_string())
+            .parse::<i64>()
+            .ok()
+            .filter(|w| *w == 58 || *w == 80)
+            .unwrap_or(d.paper_width),
     })
 }
 
@@ -278,11 +286,27 @@ pub fn save_settings(
     ensure(!s.store_name.trim().is_empty(), "门店名称必填")?;
     ensure((1..=3650).contains(&s.warranty_days), "保修天数需在 1~3650 之间")?;
     ensure(!s.warranty_terms.trim().is_empty(), "质保条款不能为空")?;
+    ensure(
+        s.paper_width == 58 || s.paper_width == 80,
+        "小票纸张仅支持 58mm 或 80mm",
+    )?;
+    ensure(
+        s.store_phone.trim().chars().count() <= 40,
+        "门店电话不能超过 40 个字符",
+    )?;
+    ensure(
+        s.store_address.trim().chars().count() <= 120,
+        "门店地址不能超过 120 个字符",
+    )?;
     let mut conn = pool.get()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     setting_set(&tx, "store_name", s.store_name.trim())?;
     setting_set(&tx, "warranty_days", &s.warranty_days.to_string())?;
     setting_set(&tx, "warranty_terms", s.warranty_terms.trim())?;
+    setting_set(&tx, "store_phone", s.store_phone.trim())?;
+    setting_set(&tx, "store_address", s.store_address.trim())?;
+    setting_set(&tx, "store_logo", s.store_logo.trim())?;
+    setting_set(&tx, "paper_width", &s.paper_width.to_string())?;
     repo::audit(&tx, &auth.user_id, "save_settings", "settings", "global", &s.store_name)?;
     tx.commit()?;
     Ok(())
