@@ -1,5 +1,7 @@
 # FixStock
 
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+
 手机维修行业进销存桌面系统（Rust + GPUI Kit + SQLite）。
 
 ## 官网与文档
@@ -38,3 +40,15 @@ git push origin v1.3.0
 ```
 
 界面基于 GPUI Kit 1.0（依赖自带配套的 GPUI 0.3 运行时），中文字体与输入法由系统平台渲染层处理。
+
+## 开源许可
+
+本项目基于 [Apache License 2.0](LICENSE) 开源，版权归 QianChengYuan 及 FixStock 贡献者所有。
+
+- 允许商业使用、修改、分发与闭源集成；分发时需保留许可证及相关声明。
+- 包含明确的专利授权条款；如修改了项目源码，请按许可证要求说明修改内容。
+- 完整条款与免责声明见 [`LICENSE`](LICENSE)，版权与归属声明见 [`NOTICE`](NOTICE)。
+- 第三方依赖遵循其自身许可证，详见 `Cargo.lock` 与 `website/package-lock.json` 中的依赖清单。
+
+GitHub：<https://github.com/QianChengYuan/FixStock>  
+GitCode：<https://gitcode.com/yuan_1992/FixStock>

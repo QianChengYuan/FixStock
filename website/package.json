@@ -2,6 +2,7 @@
   "name": "fixstock-website",
   "version": "1.0.0",
   "private": true,
+  "license": "Apache-2.0",
   "type": "module",
   "scripts": {
     "docs:dev": "vitepress dev",
@@ -13,4 +14,3 @@
     "vue": "^3.5.13"
   }
 }
-

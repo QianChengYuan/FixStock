@@ -1,0 +1,11 @@
+FixStock
+Copyright 2026 QianChengYuan
+
+This product includes software developed by QianChengYuan and the FixStock contributors.
+
+The source code of FixStock is licensed under the Apache License, Version 2.0.
+See the LICENSE file in the root of the repository for the full license text.
+
+Third-party dependencies remain under their respective licenses. Their names,
+versions, and license identifiers are recorded in Cargo.lock (Rust dependencies)
+and website/package-lock.json (website dependencies).

@@ -109,7 +109,7 @@ export default defineConfig({
       linkText: '返回首页'
     },
     footer: {
-      message: '本地优先 · 数据自主可控',
+      message: '本地优先 · 数据自主可控 · 基于 Apache License 2.0 开源',
       copyright: 'Copyright © 2026 QianChengYuan · FixStock'
     }
   }

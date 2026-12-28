@@ -2,6 +2,10 @@
 name = "fixstock"
 version = "1.3.0"
 edition = "2021"
+license = "Apache-2.0"
+description = "手机维修行业进销存桌面系统（Rust + GPUI Kit + SQLite）"
+repository = "https://github.com/QianChengYuan/FixStock"
+homepage = "https://qianchengyuan.github.io/FixStock/"
 
 [dependencies]
 gpui-kit = "1.0.0"
