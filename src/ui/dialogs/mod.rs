@@ -18,6 +18,7 @@ mod base_hub;
 mod recycle;
 mod settings_data;
 mod print_preview;
+mod attachment_preview;
 mod shift;
 
 impl App {
@@ -27,8 +28,12 @@ impl App {
 
     pub(crate) fn dialogs_view(&mut self, window: &mut Window, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
         let p = Palette::new(self.dark);
-        let dialog = if self.print_preview.is_some() {
+        let dialog = if self.attachment_preview.is_some() {
+            Some(self.attachment_preview_dialog(cx))
+        } else if self.print_preview.is_some() {
             Some(self.print_preview_dialog(cx))
+        } else if self.repair.void_event_id.is_some() {
+            Some(self.void_event_dialog(cx))
         } else if self.shift.show {
             Some(self.shift_dialog(window, cx))
         } else if self.repair.show_repair_device_picker {
@@ -51,6 +56,12 @@ impl App {
             Some(self.consume_dialog(window, cx))
         } else if self.repair.show_payment {
             Some(self.payment_dialog(window, cx))
+        } else if self.repair.show_attachment {
+            Some(self.attachment_dialog(window, cx))
+        } else if self.repair.show_manual_log {
+            Some(self.manual_log_dialog(window, cx))
+        } else if self.repair.show_inspection {
+            Some(self.inspection_dialog(window, cx))
         } else if self.purchase.show_purchase {
             Some(self.purchase_dialog(window, cx))
         } else if self.sale.show_sale_customer_picker {
@@ -207,6 +218,8 @@ impl App {
                                 this.settings_ui.show_user = false;
                                 this.settings_ui.show_demo_seed = false;
                                 this.settings_ui.show_clear_data = false;
+                                this.attachment_preview = None;
+                                this.repair.void_event_id = None;
                                 this.repair.detail_open = false;
                                 cx.notify();
                             })),

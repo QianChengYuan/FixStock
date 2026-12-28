@@ -243,8 +243,9 @@ pub struct App {
     settings_ui: SettingsUi,
     data: DataCache,
     inputs: HashMap<String, Entity<InputState>>,
-        print_preview: Option<PrintReady>,
-        shift: ShiftUi,
+    print_preview: Option<PrintReady>,
+    attachment_preview: Option<AttachmentPreview>,
+    shift: ShiftUi,
 }
 
 impl App {
@@ -270,8 +271,9 @@ impl App {
             settings_ui: SettingsUi::default(),
             data: DataCache::default(),
             inputs: HashMap::new(),
-                print_preview: None,
-                shift: ShiftUi::default(),
+            print_preview: None,
+            attachment_preview: None,
+            shift: ShiftUi::default(),
         };
         app.send(Task::LoadModels);
         app.send(Task::LoadSettings);
@@ -326,6 +328,10 @@ impl App {
                 ResultData::Dictionaries(v) => self.dictionary.dicts = v,
                 ResultData::Expenses(v) => self.data.expenses = v,
                 ResultData::Recycles(v) => self.data.recycles = v,
+                ResultData::AttachmentPreview(preview) => {
+                    self.toast.clear();
+                    self.attachment_preview = Some(preview);
+                }
                 ResultData::PrintPreview(ready) => {
                     self.toast.clear();
                     self.print_preview = Some(ready);
@@ -376,6 +382,8 @@ impl App {
                 self.finance.recycle_detail_id = None;
                 self.finance.recycle_void = None;
                 self.print_preview = None;
+                self.attachment_preview = None;
+                self.repair.void_event_id = None;
                 self.toast.success(message);
                 self.refresh();
             }

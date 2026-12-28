@@ -83,6 +83,743 @@ fn ensure_own_order(
     Ok(())
 }
 
+fn require_trace_maintainer(auth: &AuthContext) -> Result<()> {
+    ensure(
+        matches!(auth.role, Role::Admin | Role::Technician),
+        "仅工程师或管理员可维护过程留痕"
+    )?;
+    Ok(())
+}
+
+fn db_base_dir(pool: &SqlitePool) -> Result<std::path::PathBuf> {
+    let conn = pool.get()?;
+    let mut stmt = conn.prepare("PRAGMA database_list")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == "main" {
+            let file: String = row.get(2)?;
+            if !file.is_empty() {
+                if let Some(parent) = std::path::Path::new(&file).parent() {
+                    return Ok(parent.to_path_buf());
+                }
+            }
+            break;
+        }
+    }
+    Ok(crate::db::data_dir())
+}
+
+fn attachments_root(pool: &SqlitePool) -> Result<std::path::PathBuf> {
+    Ok(db_base_dir(pool)?.join("attachments").join("repair"))
+}
+
+fn ensure_order_access_conn(
+    conn: &rusqlite::Connection,
+    auth: &AuthContext,
+    order_id: &str,
+) -> Result<()> {
+    let tech: Option<Option<String>> = conn
+        .query_row(
+            "SELECT technician FROM repair_orders WHERE id=?1",
+            [order_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let tech = tech.ok_or_else(|| AppError::msg("工单不存在"))?;
+    if auth.role == Role::Technician {
+        ensure(tech.as_deref() == Some(auth.user_id.as_str()), "仅可操作自己的工单")?;
+    }
+    Ok(())
+}
+
+fn validate_attachment_part(original_name: &str, bytes: &[u8]) -> Result<(String, String, String)> {
+    ensure(!bytes.is_empty(), "附件文件不能为空")?;
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
+        return Err(AppError::msg(format!(
+            "附件大小超过上限（{} MB）",
+            MAX_ATTACHMENT_BYTES / 1024 / 1024
+        )));
+    }
+    let file_name = std::path::Path::new(original_name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    ensure(!file_name.is_empty(), "附件文件名不能为空")?;
+    let ext = file_name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let (normalized_ext, mime) = match ext.as_str() {
+        "jpg" | "jpeg" => ("jpg", "image/jpeg"),
+        "png" => ("png", "image/png"),
+        "webp" => ("webp", "image/webp"),
+        _ => return Err(AppError::msg("仅支持 JPG / PNG / WebP 图片附件")),
+    };
+    let magic_ok = match normalized_ext {
+        "jpg" => bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF,
+        "png" => bytes.len() >= 8 && bytes[..8] == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
+        "webp" => {
+            bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP"
+        }
+        _ => false,
+    };
+    ensure(magic_ok, "文件内容与扩展名不一致或不是有效图片")?;
+    Ok((normalized_ext.to_string(), mime.to_string(), file_name))
+}
+
+fn load_attachments(
+    conn: &rusqlite::Connection,
+    order_id: &str,
+) -> Result<Vec<RepairAttachment>> {
+    let mut stmt = conn.prepare(
+        "SELECT a.id,a.order_id,a.stage,a.rel_path,a.original_name,a.mime_type,a.size_bytes,
+                COALESCE(a.note,''),COALESCE(a.uploaded_by,''),COALESCE(u.display_name,a.uploaded_by,''),a.uploaded_at
+         FROM repair_attachments a LEFT JOIN users u ON u.id=a.uploaded_by
+         WHERE a.order_id=?1 ORDER BY a.uploaded_at, a.id",
+    )?;
+    let rows = stmt.query_map([order_id], |r| {
+        let stage_s: String = r.get(2)?;
+        Ok(RepairAttachment {
+            id: r.get(0)?,
+            order_id: r.get(1)?,
+            stage: AttachmentStage::parse(&stage_s).unwrap_or(AttachmentStage::IntakeAppearance),
+            rel_path: r.get(3)?,
+            original_name: r.get(4)?,
+            mime_type: r.get(5)?,
+            size_bytes: r.get(6)?,
+            note: r.get(7)?,
+            uploaded_by: r.get(8)?,
+            uploaded_by_name: r.get(9)?,
+            uploaded_at: r.get(10)?,
+        })
+    })?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}
+
+fn load_repair_timeline(
+    conn: &rusqlite::Connection,
+    order_id: &str,
+) -> Result<Vec<TimelineEntry>> {
+    let mut entries: Vec<TimelineEntry> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT e.id,e.kind,e.action,e.content,COALESCE(u.display_name,e.operator,''),e.created_at,
+                    CASE WHEN e.voided_at IS NULL THEN 0 ELSE 1 END
+             FROM repair_events e LEFT JOIN users u ON u.id=e.operator
+             WHERE e.order_id=?1",
+        )?;
+        for row in stmt.query_map([order_id], |r| {
+            Ok(TimelineEntry {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                action: r.get(2)?,
+                content: r.get(3)?,
+                operator: r.get(4)?,
+                created_at: r.get(5)?,
+                voided: r.get::<_, i64>(6)? != 0,
+            })
+        })? {
+            entries.push(row?);
+        }
+    }
+    {
+        let mut stmt = conn.prepare(
+            "SELECT l.id,COALESCE(l.from_status,''),l.to_status,COALESCE(l.note,''),
+                    COALESCE(u.display_name,l.operator,''),l.created_at
+             FROM repair_logs l LEFT JOIN users u ON u.id=l.operator
+             WHERE l.order_id=?1",
+        )?;
+        for row in stmt.query_map([order_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })? {
+            let (id, from, to, note, operator, created_at) = row?;
+            let from_label = if from.is_empty() {
+                "新建".to_string()
+            } else {
+                RepairStatus::parse(&from).label().to_string()
+            };
+            let mut content = format!("{} → {}", from_label, RepairStatus::parse(&to).label());
+            if !note.trim().is_empty() {
+                content.push_str(&format!(" · {}", note.trim()));
+            }
+            entries.push(TimelineEntry {
+                id,
+                kind: "legacy".to_string(),
+                action: "status_change".to_string(),
+                content,
+                operator,
+                created_at,
+                voided: false,
+            });
+        }
+    }
+    entries.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(entries)
+}
+
+fn validate_inspection_items(items: &[InspectionItemInput]) -> Result<Vec<InspectionItemRow>> {
+    for it in items {
+        if !INSPECTION_ITEMS.iter().any(|(k, _)| *k == it.key) {
+            return Err(AppError::msg(format!("存在未知的验机项：{}", it.key)));
+        }
+    }
+    let mut normalized = Vec::new();
+    let mut missing: Vec<&str> = Vec::new();
+    for (key, label) in INSPECTION_ITEMS {
+        let matched: Vec<&InspectionItemInput> = items.iter().filter(|i| i.key == *key).collect();
+        if matched.is_empty() {
+            missing.push(label);
+            continue;
+        }
+        if matched.len() != 1 {
+            return Err(AppError::msg(format!("验机项「{}」重复", label)));
+        }
+        let it = matched[0];
+        let note = it.note.trim();
+        if it.result == InspectionResult::Fail && note.is_empty() {
+            return Err(AppError::msg(format!("验机项「{}」不通过须填写说明", label)));
+        }
+        normalized.push(InspectionItemRow {
+            key: (*key).to_string(),
+            label: (*label).to_string(),
+            result: it.result,
+            note: note.to_string(),
+        });
+    }
+    if !missing.is_empty() {
+        return Err(AppError::msg(format!(
+            "请完成全部必验项，缺失：{}",
+            missing.join("、")
+        )));
+    }
+    Ok(normalized)
+}
+
+fn inspection_overall(items: &[InspectionItemRow]) -> &'static str {
+    if items.iter().any(|i| i.result == InspectionResult::Fail) {
+        "fail"
+    } else {
+        "pass"
+    }
+}
+
+fn load_inspection_snapshot(
+    conn: &rusqlite::Connection,
+    order_id: &str,
+) -> Result<Option<InspectionSnapshot>> {
+    let head: Option<(String, String, String, String, String, String, i64)> = conn
+        .query_row(
+            "SELECT i.id,COALESCE(i.inspector,''),COALESCE(u.display_name,i.inspector,''),
+                    COALESCE(i.inspected_at,''),i.result,COALESCE(i.remark,''),i.sealed
+             FROM repair_inspections i LEFT JOIN users u ON u.id=i.inspector
+             WHERE i.order_id=?1",
+            [order_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get::<_, i64>(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((inspection_id, inspector, inspector_name, inspected_at, result, remark, sealed)) =
+        head
+    else {
+        return Ok(None);
+    };
+    let mut stmt = conn.prepare(
+        "SELECT item_key,item_label,result,COALESCE(note,'') FROM repair_inspection_items
+         WHERE inspection_id=?1 ORDER BY sort_order",
+    )?;
+    let items = stmt
+        .query_map([&inspection_id], |r| {
+            let result_s: String = r.get(2)?;
+            Ok(InspectionItemRow {
+                key: r.get(0)?,
+                label: r.get(1)?,
+                result: InspectionResult::parse(&result_s)
+                    .unwrap_or(InspectionResult::NotApplicable),
+                note: r.get(3)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(Some(InspectionSnapshot {
+        id: inspection_id,
+        order_id: order_id.to_string(),
+        inspector,
+        inspector_name,
+        inspected_at,
+        result,
+        remark,
+        sealed: sealed != 0,
+        items,
+    }))
+}
+
+/// 上传工单过程照片：校验类型/魔数/大小，写临时文件后事务写库，失败清理临时文件与记录。
+#[allow(clippy::too_many_arguments)]
+pub fn add_repair_attachment(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    order_id: &str,
+    stage: AttachmentStage,
+    original_name: &str,
+    bytes: &[u8],
+    note: &str,
+) -> Result<String> {
+    require_trace_maintainer(auth)?;
+    auth.require(Permission::RepairEdit)?;
+    let (ext, mime, file_name) = validate_attachment_part(original_name, bytes)?;
+    let mut conn = pool.get()?;
+    {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_own_order(&tx, auth, order_id)?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM repair_orders WHERE id=?1)",
+            [order_id],
+            |r| r.get(0),
+        )?;
+        ensure(exists, "工单不存在")?;
+    }
+    let root = attachments_root(pool)?;
+    let dir = root.join(order_id);
+    let id = new_id();
+    let final_name = format!("{id}.{ext}");
+    let rel_path = format!("attachments/repair/{order_id}/{final_name}");
+    let final_path = dir.join(&final_name);
+    let tmp_path = dir.join(format!(".tmp-{id}"));
+    let write_result = (|| -> Result<()> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_own_order(&tx, auth, order_id)?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM repair_orders WHERE id=?1)",
+            [order_id],
+            |r| r.get(0),
+        )?;
+        ensure(exists, "工单不存在")?;
+        // 文件在事务提交之前写入最终位置：写入失败时事务回滚，提交失败时由外层清理文件。
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(&tmp_path, bytes)?;
+        std::fs::rename(&tmp_path, &final_path)?;
+        tx.execute(
+            "INSERT INTO repair_attachments(id,order_id,stage,rel_path,original_name,mime_type,size_bytes,note,uploaded_by,uploaded_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                id,
+                order_id,
+                stage.as_str(),
+                rel_path,
+                file_name,
+                mime,
+                bytes.len() as i64,
+                note.trim(),
+                auth.user_id,
+                now_str()
+            ],
+        )?;
+        repo::repair_event(
+            &tx,
+            order_id,
+            "auto",
+            "attachment_add",
+            &format!("上传{}附件：{}", stage.label(), file_name),
+            &auth.user_id,
+        )?;
+        repo::audit(
+            &tx,
+            &auth.user_id,
+            "add_repair_attachment",
+            "repair_attachments",
+            &id,
+            &format!("{} {}（{} 字节）", stage.as_str(), file_name, bytes.len()),
+        )?;
+        tx.commit().map_err(AppError::from)
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        let _ = std::fs::remove_file(&final_path);
+    }
+    write_result.map(|_| id)
+}
+
+pub fn list_repair_attachments(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    order_id: &str,
+) -> Result<Vec<RepairAttachment>> {
+    auth.require(Permission::RepairCreate)?;
+    let conn = pool.get()?;
+    ensure_order_access_conn(&conn, auth, order_id)?;
+    load_attachments(&conn, order_id)
+}
+
+/// 预览附件：校验附件归属当前工单，返回受控的本地路径并写入预览审计。
+pub fn preview_repair_attachment(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    order_id: &str,
+    attachment_id: &str,
+) -> Result<std::path::PathBuf> {
+    auth.require(Permission::RepairCreate)?;
+    let mut conn = pool.get()?;
+    ensure_order_access_conn(&conn, auth, order_id)?;
+    let rel_path: Option<String> = conn
+        .query_row(
+            "SELECT rel_path FROM repair_attachments WHERE id=?1 AND order_id=?2",
+            params![attachment_id, order_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let rel_path = rel_path.ok_or_else(|| AppError::msg("附件不存在或不属于当前工单"))?;
+    ensure(
+        rel_path.starts_with(&format!("attachments/repair/{order_id}/"))
+            && !rel_path.contains(".."),
+        "附件路径非法"
+    )?;
+    let full = db_base_dir(pool)?.join(&rel_path);
+    ensure(full.is_file(), "附件文件不存在")?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    repo::audit(
+        &tx,
+        &auth.user_id,
+        "preview_repair_attachment",
+        "repair_attachments",
+        attachment_id,
+        &rel_path,
+    )?;
+    tx.commit()?;
+    Ok(full)
+}
+
+/// 原生预览所需的附件资料：沿用 `preview_repair_attachment` 的归属/路径校验与预览审计。
+pub fn repair_attachment_preview(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    order_id: &str,
+    attachment_id: &str,
+) -> Result<AttachmentPreview> {
+    let full = preview_repair_attachment(pool, auth, order_id, attachment_id)?;
+    let conn = pool.get()?;
+    let row = conn
+        .query_row(
+            "SELECT o.order_no, a.stage, a.original_name, a.mime_type, a.size_bytes, a.note,
+                    COALESCE(NULLIF(TRIM(u.display_name), ''), a.uploaded_by, '—'), a.uploaded_at
+             FROM repair_attachments a
+             JOIN repair_orders o ON o.id = a.order_id
+             LEFT JOIN users u ON u.id = a.uploaded_by
+             WHERE a.id=?1 AND a.order_id=?2",
+            params![attachment_id, order_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| AppError::msg("附件不存在或不属于当前工单"))?;
+    Ok(AttachmentPreview {
+        attachment_id: attachment_id.to_string(),
+        order_no: row.0,
+        stage: AttachmentStage::parse(&row.1).unwrap_or(AttachmentStage::IntakeAppearance),
+        original_name: row.2,
+        mime_type: row.3,
+        size_bytes: row.4,
+        note: row.5,
+        uploaded_by_name: row.6,
+        uploaded_at: row.7,
+        path: full.to_string_lossy().into_owned(),
+    })
+}
+
+/// 删除附件：仅管理员可删除，同时移除文件并写入审计与时间轴事件。
+pub fn delete_repair_attachment(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    order_id: &str,
+    attachment_id: &str,
+) -> Result<()> {
+    ensure(auth.role == Role::Admin, "仅管理员可删除附件")?;
+    let mut conn = pool.get()?;
+    let root = db_base_dir(pool)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let found: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT rel_path,stage,original_name FROM repair_attachments WHERE id=?1 AND order_id=?2",
+            params![attachment_id, order_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let (rel_path, stage_s, original_name) =
+        found.ok_or_else(|| AppError::msg("附件不存在或不属于当前工单"))?;
+    ensure(
+        rel_path.starts_with(&format!("attachments/repair/{order_id}/"))
+            && !rel_path.contains(".."),
+        "附件路径非法"
+    )?;
+    let full = root.join(&rel_path);
+    tx.execute(
+        "DELETE FROM repair_attachments WHERE id=?1 AND order_id=?2",
+        params![attachment_id, order_id],
+    )?;
+    let stage_label = AttachmentStage::parse(&stage_s)
+        .map(|s| s.label())
+        .unwrap_or(&stage_s);
+    repo::repair_event(
+        &tx,
+        order_id,
+        "auto",
+        "attachment_delete",
+        &format!("删除{}附件：{}", stage_label, original_name),
+        &auth.user_id,
+    )?;
+    repo::audit(
+        &tx,
+        &auth.user_id,
+        "delete_repair_attachment",
+        "repair_attachments",
+        attachment_id,
+        &format!("{} {} {}", stage_s, original_name, rel_path),
+    )?;
+    tx.commit()?;
+    // 只在数据库记录已成功提交、确实删除之后移除文件；删除文件失败不逆转已审计的业务结果。
+    if full.exists() {
+        let _ = std::fs::remove_file(&full);
+    }
+    Ok(())
+}
+
+/// 手工追加维修日志（不可篡改，仅支持追加/管理员作废留审计）。
+pub fn add_manual_repair_log(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    order_id: &str,
+    content: &str,
+) -> Result<String> {
+    require_trace_maintainer(auth)?;
+    auth.require(Permission::RepairEdit)?;
+    let content = content.trim();
+    ensure(!content.is_empty(), "手工日志内容不能为空")?;
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure_own_order(&tx, auth, order_id)?;
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM repair_orders WHERE id=?1)",
+        [order_id],
+        |r| r.get(0),
+    )?;
+    ensure(exists, "工单不存在")?;
+    let id = new_id();
+    tx.execute(
+        "INSERT INTO repair_events(id,order_id,kind,action,content,operator,created_at)
+         VALUES(?1,?2,'manual','manual',?3,?4,?5)",
+        params![id, order_id, content, auth.user_id, now_str()],
+    )?;
+    repo::audit(
+        &tx,
+        &auth.user_id,
+        "add_manual_repair_log",
+        "repair_orders",
+        order_id,
+        content,
+    )?;
+    tx.commit()?;
+    Ok(id)
+}
+
+/// 作废日志：不物理删除，保留原始内容并标记作废人/时间，全程审计（仅管理员）。
+pub fn void_repair_event(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    order_id: &str,
+    event_id: &str,
+) -> Result<()> {
+    ensure(auth.role == Role::Admin, "仅管理员可作废日志")?;
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let found: Option<(String, Option<String>)> = tx
+        .query_row(
+            "SELECT content,voided_at FROM repair_events WHERE id=?1 AND order_id=?2",
+            params![event_id, order_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (content, voided_at) = found.ok_or_else(|| AppError::msg("日志记录不存在"))?;
+    ensure(voided_at.is_none(), "该日志已作废")?;
+    let now = now_str();
+    tx.execute(
+        "UPDATE repair_events SET voided_at=?2, voided_by=?3 WHERE id=?1",
+        params![event_id, now, auth.user_id],
+    )?;
+    repo::audit(
+        &tx,
+        &auth.user_id,
+        "void_repair_event",
+        "repair_events",
+        event_id,
+        &content,
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn repair_timeline(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    order_id: &str,
+) -> Result<Vec<TimelineEntry>> {
+    auth.require(Permission::RepairCreate)?;
+    let conn = pool.get()?;
+    ensure_order_access_conn(&conn, auth, order_id)?;
+    load_repair_timeline(&conn, order_id)
+}
+
+/// 保存交机验机清单（草稿）；取机时由 pickup_repair 校验并固化封存。
+pub fn save_repair_inspection(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    order_id: &str,
+    items: &[InspectionItemInput],
+    remark: &str,
+) -> Result<()> {
+    require_trace_maintainer(auth)?;
+    auth.require(Permission::RepairEdit)?;
+    let normalized = validate_inspection_items(items)?;
+    let overall = inspection_overall(&normalized);
+    let mut conn = pool.get()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure_own_order(&tx, auth, order_id)?;
+    let status_s: Option<String> = tx
+        .query_row(
+            "SELECT status FROM repair_orders WHERE id=?1",
+            [order_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let status = RepairStatus::parse(&status_s.ok_or_else(|| AppError::msg("工单不存在"))?);
+    let existing: Option<(String, i64)> = tx
+        .query_row(
+            "SELECT id,sealed FROM repair_inspections WHERE order_id=?1",
+            [order_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((inspection_id, sealed)) = existing {
+        if sealed != 0 && auth.role != Role::Admin {
+            return Err(AppError::forbidden("已封存的验机记录仅管理员可修改"));
+        }
+        ensure(
+            status == RepairStatus::Ready || (sealed != 0 && status == RepairStatus::Done),
+            "仅待取机工单可填写交机验机清单"
+        )?;
+        tx.execute(
+            "UPDATE repair_inspections SET result=?2, remark=?3, updated_at=?4 WHERE id=?1",
+            params![inspection_id, overall, remark.trim(), now_str()],
+        )?;
+        tx.execute(
+            "DELETE FROM repair_inspection_items WHERE inspection_id=?1",
+            [&inspection_id],
+        )?;
+        insert_inspection_items(&tx, &inspection_id, &normalized)?;
+        repo::audit(
+            &tx,
+            &auth.user_id,
+            if sealed != 0 {
+                "modify_sealed_inspection"
+            } else {
+                "save_repair_inspection"
+            },
+            "repair_inspections",
+            &inspection_id,
+            &format!(
+                "验机结论：{}（{} 项）{}",
+                if overall == "fail" { "不通过" } else { "通过" },
+                normalized.len(),
+                remark.trim()
+            ),
+        )?;
+    } else {
+        ensure(status == RepairStatus::Ready, "仅待取机工单可填写交机验机清单")?;
+        let inspection_id = new_id();
+        tx.execute(
+            "INSERT INTO repair_inspections(id,order_id,result,remark,sealed,updated_at)
+             VALUES(?1,?2,?3,?4,0,?5)",
+            params![inspection_id, order_id, overall, remark.trim(), now_str()],
+        )?;
+        insert_inspection_items(&tx, &inspection_id, &normalized)?;
+        repo::audit(
+            &tx,
+            &auth.user_id,
+            "save_repair_inspection",
+            "repair_inspections",
+            &inspection_id,
+            &format!("验机结论：{}（{} 项）", if overall == "fail" { "不通过" } else { "通过" }, normalized.len()),
+        )?;
+        repo::repair_event(
+            &tx,
+            order_id,
+            "auto",
+            "inspection_save",
+            &format!(
+                "保存交机验机清单（{}）",
+                if overall == "fail" { "不通过" } else { "通过" }
+            ),
+            &auth.user_id,
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn insert_inspection_items(
+    tx: &rusqlite::Transaction,
+    inspection_id: &str,
+    items: &[InspectionItemRow],
+) -> Result<()> {
+    for (idx, it) in items.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO repair_inspection_items(id,inspection_id,item_key,item_label,result,note,sort_order)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                new_id(),
+                inspection_id,
+                it.key,
+                it.label,
+                it.result.as_str(),
+                it.note,
+                idx as i64
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 fn repair_net_paid(tx: &rusqlite::Transaction, order_id: &str) -> Result<Cents> {
     tx.query_row(
         "SELECT COALESCE((SELECT SUM(amount) FROM payments WHERE ref_type='repair' AND ref_id=?1 AND kind IN ('deposit','payment')),0)
@@ -1041,6 +1778,14 @@ pub fn create_repair(pool: &SqlitePool, auth: &AuthContext, draft: &RepairDraft)
         &id,
         &draft.fault_desc,
     )?;
+    repo::repair_event(
+        &tx,
+        &id,
+        "auto",
+        "create",
+        &format!("创建工单：{}", draft.fault_desc.trim()),
+        &auth.user_id,
+    )?;
     tx.commit()?;
     Ok(id)
 }
@@ -1075,6 +1820,14 @@ pub fn update_fault(
         "repair_orders",
         order_id,
         fault_desc.trim(),
+    )?;
+    repo::repair_event(
+        &tx,
+        order_id,
+        "auto",
+        "update_fault",
+        &format!("修改故障描述：{}", fault_desc.trim()),
+        &auth.user_id,
     )?;
     tx.commit()?;
     Ok(())
@@ -1128,6 +1881,14 @@ pub fn assign_technician(
         order_id,
         technician_id,
     )?;
+    repo::repair_event(
+        &tx,
+        order_id,
+        "auto",
+        "assign_technician",
+        &format!("分配技师：{}", technician_id),
+        &auth.user_id,
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -1152,6 +1913,7 @@ pub fn start_inspect(pool: &SqlitePool, auth: &AuthContext, order_id: &str) -> R
         "开始检测",
         true,
     )?;
+    repo::repair_event(&tx, order_id, "auto", "inspect", "开始检测", &auth.user_id)?;
     tx.commit()?;
     Ok(())
 }
@@ -1173,6 +1935,14 @@ pub fn mark_unrepairable(
         &auth.user_id,
         if reason.trim().is_empty() { "无法修复" } else { reason.trim() },
         true,
+    )?;
+    repo::repair_event(
+        &tx,
+        order_id,
+        "auto",
+        "unrepairable",
+        if reason.trim().is_empty() { "无法修复" } else { reason.trim() },
+        &auth.user_id,
     )?;
     tx.commit()?;
     Ok(())
@@ -1196,6 +1966,14 @@ pub fn mark_outsourced(
         if note.trim().is_empty() { "转寄修" } else { note.trim() },
         true,
     )?;
+    repo::repair_event(
+        &tx,
+        order_id,
+        "auto",
+        "outsourced",
+        if note.trim().is_empty() { "转寄修" } else { note.trim() },
+        &auth.user_id,
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -1213,6 +1991,7 @@ pub fn resume_repair(pool: &SqlitePool, auth: &AuthContext, order_id: &str) -> R
         "寄修返回",
         true,
     )?;
+    repo::repair_event(&tx, order_id, "auto", "resume", "寄修返回", &auth.user_id)?;
     tx.commit()?;
     Ok(())
 }
@@ -1247,6 +2026,7 @@ pub fn reopen_repair(pool: &SqlitePool, auth: &AuthContext, order_id: &str) -> R
         }
         _ => return Err(AppError::msg("当前工单状态不可重新打开")),
     }
+    repo::repair_event(&tx, order_id, "auto", "reopen", "重新打开工单", &auth.user_id)?;
     tx.commit()?;
     Ok(())
 }
@@ -1375,6 +2155,14 @@ fn audit_quote_status(
         order_id,
         detail,
     )?;
+    repo::repair_event(
+        tx,
+        order_id,
+        "auto",
+        "quote",
+        &format!("保存报价：{}", detail),
+        &auth.user_id,
+    )?;
     Ok(())
 }
 
@@ -1389,6 +2177,14 @@ pub fn confirm_quote(pool: &SqlitePool, auth: &AuthContext, order_id: &str) -> R
         &auth.user_id,
         "客户确认报价",
         true,
+    )?;
+    repo::repair_event(
+        &tx,
+        order_id,
+        "auto",
+        "confirm_quote",
+        "客户确认报价",
+        &auth.user_id,
     )?;
     tx.commit()?;
     Ok(())
@@ -1480,6 +2276,14 @@ pub fn consume_parts(
         "repair_orders",
         order_id,
         &format!("成本 {} 分", total),
+    )?;
+    repo::repair_event(
+        &tx,
+        order_id,
+        "auto",
+        "consume_parts",
+        &format!("领料 {} 项，成本 {} 分", items.len(), total),
+        &auth.user_id,
     )?;
     tx.commit()?;
     Ok(())
@@ -1589,6 +2393,14 @@ pub fn replace_consumed_part(
         order_id,
         &format!("{} ×{} -> {} ×{}", old_name, old_remain, name, item.qty),
     )?;
+    repo::repair_event(
+        &tx,
+        order_id,
+        "auto",
+        "replace_consumed_part",
+        &format!("修改领料：{} ×{} -> {} ×{}", old_name, old_remain, name, item.qty),
+        &auth.user_id,
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -1658,6 +2470,14 @@ pub fn return_parts(
         "repair_orders",
         order_id,
         &format!("退料成本 {} 分", total),
+    )?;
+    repo::repair_event(
+        &tx,
+        order_id,
+        "auto",
+        "return_parts",
+        &format!("退料成本 {} 分", total),
+        &auth.user_id,
     )?;
     tx.commit()?;
     Ok(())
@@ -1761,6 +2581,14 @@ pub fn finish_repair(
         order_id,
         &format!("应收 {} 分", final_fee),
     )?;
+    repo::repair_event(
+        &tx,
+        order_id,
+        "auto",
+        "finish",
+        &format!("完成维修，应收 {} 分", final_fee),
+        &auth.user_id,
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -1850,6 +2678,14 @@ pub fn add_deposit_mixed(
         order_id,
         &format!("定金 {} 分（{}）", amount, tender_text(payments)),
     )?;
+    repo::repair_event(
+        &tx,
+        order_id,
+        "auto",
+        "add_deposit",
+        &format!("收定金 {} 分（{}）", amount, tender_text(payments)),
+        &auth.user_id,
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -1907,6 +2743,14 @@ pub fn pay_repair_mixed(
         order_id,
         &format!("收款 {} 分（{}），累计 {} 分", amount, tender_text(payments), paid),
     )?;
+    repo::repair_event(
+        &tx,
+        order_id,
+        "auto",
+        "pay_repair",
+        &format!("收款 {} 分（{}），累计 {} 分", amount, tender_text(payments), paid),
+        &auth.user_id,
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -1928,7 +2772,47 @@ pub fn pickup_repair(pool: &SqlitePool, auth: &AuthContext, order_id: &str) -> R
         paid >= final_fee,
         "尚有未收尾款，请先收清后再确认取机",
     )?;
+    let snapshot = load_inspection_snapshot(&tx, order_id)?
+        .ok_or_else(|| AppError::msg("取机前请完成交机验机确认并保存验机清单"))?;
+    let inputs: Vec<InspectionItemInput> = snapshot
+        .items
+        .iter()
+        .map(|it| InspectionItemInput {
+            key: it.key.clone(),
+            result: it.result,
+            note: it.note.clone(),
+        })
+        .collect();
+    let normalized = validate_inspection_items(&inputs)
+        .map_err(|e| AppError::msg(format!("交机验机未完成：{}", e)))?;
+    let inspection_result = inspection_overall(&normalized);
+    let inspection_remark = snapshot.remark.clone();
     let now = now_str();
+    tx.execute(
+        "UPDATE repair_inspections SET inspector=?2,inspected_at=?3,result=?4,remark=?5,
+                sealed=1,sealed_by=?2,sealed_at=?3,updated_at=?3 WHERE order_id=?1",
+        params![
+            order_id,
+            auth.user_id,
+            now,
+            inspection_result,
+            inspection_remark
+        ],
+    )?;
+    repo::audit(
+        &tx,
+        &auth.user_id,
+        "pickup_inspection",
+        "repair_inspections",
+        &snapshot.id,
+        &format!(
+            "交机验机确认：{}（验机人 {}，{} 项）{}",
+            if inspection_result == "fail" { "不通过" } else { "通过" },
+            auth.user_id,
+            normalized.len(),
+            inspection_remark.trim()
+        ),
+    )?;
     tx.execute(
         "UPDATE repair_orders SET paid_at=COALESCE(paid_at, ?2), updated_at=?2 WHERE id=?1",
         params![order_id, now],
@@ -1949,6 +2833,17 @@ pub fn pickup_repair(pool: &SqlitePool, auth: &AuthContext, order_id: &str) -> R
         "repair_orders",
         order_id,
         "确认取机",
+    )?;
+    repo::repair_event(
+        &tx,
+        order_id,
+        "auto",
+        "pickup",
+        &format!(
+            "确认取机，交机验机结论：{}",
+            if inspection_result == "fail" { "不通过" } else { "通过" }
+        ),
+        &auth.user_id,
     )?;
     tx.commit()?;
     Ok(())
@@ -1989,6 +2884,14 @@ pub fn refund_repair(
         "repair_orders",
         order_id,
         &format!("退款 {} 分，退款前净收 {} 分", amount, net_paid),
+    )?;
+    repo::repair_event(
+        &tx,
+        order_id,
+        "auto",
+        "refund_repair",
+        &format!("退款 {} 分，退款前净收 {} 分", amount, net_paid),
+        &auth.user_id,
     )?;
     tx.commit()?;
     Ok(())
@@ -2039,6 +2942,14 @@ pub fn cancel_repair(
         &auth.user_id,
         if reason.trim().is_empty() { "取消工单" } else { reason.trim() },
         true,
+    )?;
+    repo::repair_event(
+        &tx,
+        order_id,
+        "auto",
+        "cancel",
+        if reason.trim().is_empty() { "取消工单" } else { reason.trim() },
+        &auth.user_id,
     )?;
     tx.commit()?;
     Ok(())
@@ -2221,6 +3132,9 @@ pub fn repair_detail(
             logs.push(row?);
         }
     }
+    let attachments = load_attachments(&conn, order_id)?;
+    let timeline = load_repair_timeline(&conn, order_id)?;
+    let inspection = load_inspection_snapshot(&conn, order_id)?;
     Ok(RepairDetail {
         id: order_id.to_string(),
         order_no,
@@ -2244,6 +3158,9 @@ pub fn repair_detail(
         payments,
         warranty_end,
         logs,
+        attachments,
+        timeline,
+        inspection,
     })
 }
 
@@ -4878,6 +5795,24 @@ pub fn export_report_csv(pool: &SqlitePool, auth: &AuthContext) -> Result<String
     Ok(path.display().to_string())
 }
 
+fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
+    if !src.exists() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let to = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &to)?;
+        } else if ty.is_file() {
+            std::fs::copy(entry.path(), &to)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn backup_now(pool: &SqlitePool) -> Result<String> {
     // 备份始终落在当前数据库文件所在目录，保证测试库和自定义数据目录都不会
     // 误写到软件安装目录，也不会清掉其它数据库的旧备份。
@@ -4918,6 +5853,16 @@ pub fn backup_now(pool: &SqlitePool) -> Result<String> {
         path.to_string_lossy().replace('\'', "''")
     );
     conn.execute_batch(&sql)?;
+    // 数据库与附件分开存储：备份时把附件目录一并复制到同批次备份目录，保证可恢复。
+    let src_attachments = db_base_dir(pool)?.join("attachments");
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("fixstock")
+        .to_string();
+    if src_attachments.exists() {
+        copy_dir_recursive(&src_attachments, &dir.join(format!("{stem}_attachments")))?;
+    }
     let mut files: Vec<_> = std::fs::read_dir(&dir)?
         .filter_map(|e| e.ok())
         .filter(|e| e.path().extension().map(|x| x == "db").unwrap_or(false))
@@ -4926,6 +5871,12 @@ pub fn backup_now(pool: &SqlitePool) -> Result<String> {
     while files.len() > 7 {
         let old = files.remove(0);
         let _ = std::fs::remove_file(old.path());
+        if let Some(old_stem) = old.path().file_stem().and_then(|s| s.to_str()) {
+            let old_att = dir.join(format!("{old_stem}_attachments"));
+            if old_att.exists() {
+                let _ = std::fs::remove_dir_all(old_att);
+            }
+        }
     }
     Ok(name)
 }
@@ -4958,11 +5909,16 @@ pub fn migrate_data_dir(pool: &SqlitePool, auth: &AuthContext, target: &str) -> 
         db_file.to_string_lossy().replace('\'', "''")
     );
     conn.execute_batch(&sql)?;
+    // 附件随数据目录一起迁移，避免数据库迁移后照片丢失。
+    copy_dir_recursive(
+        &db_base_dir(pool)?.join("attachments"),
+        &dir.join("attachments"),
+    )?;
     let mut cfg = crate::config::AppConfig::load();
     cfg.data_dir = Some(dir);
     cfg.save()?;
     Ok(format!(
-        "数据库已迁移到 {}，重启软件后生效",
+        "数据库与附件目录已迁移到 {}，重启软件后生效",
         db_file.display()
     ))
 }
@@ -5062,6 +6018,10 @@ pub fn clear_business_data(
     let backup = backup_now(pool)?;
     let mut conn = pool.get()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // 事务提交后只删除这次被清空工单名下的受管附件目录。
+    // 不能直接删除整个 attachments/repair：同一数据目录下可能并存多个数据库（测试、备份恢复等），
+    // 它们各自的工单附件并不属于本次清空范围。
+    let mut repair_ids_to_clean: Vec<String> = Vec::new();
 
     if scope.customers {
         if !scope.repairs
@@ -5142,6 +6102,13 @@ pub fn clear_business_data(
 
     // 删除顺序按外键依赖从子到父；未勾选的模块不做任何修改。
     if scope.repairs {
+        {
+            let mut stmt = tx.prepare("SELECT id FROM repair_orders")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                repair_ids_to_clean.push(row?);
+            }
+        }
         tx.execute("UPDATE repair_orders SET warranty_id=NULL, parent_order_id=NULL", [])?;
         tx.execute("DELETE FROM repair_logs", [])?;
         tx.execute("DELETE FROM repair_part_usages", [])?;
@@ -5229,6 +6196,24 @@ pub fn clear_business_data(
         &format!("清空范围：{labels}"),
     )?;
     tx.commit()?;
+    if scope.repairs {
+        // 附件走文件系统存储，不属于数据库事务；清空维修数据提交成功后再清理受管目录。
+        // 仅删除本次被清空的工单自己的目录，其他数据库/工单的附件不受影响。
+        let repair_root = db_base_dir(pool)?.join("attachments").join("repair");
+        for order_id in &repair_ids_to_clean {
+            if order_id.is_empty()
+                || order_id.contains('/')
+                || order_id.contains('\\')
+                || order_id.contains("..")
+            {
+                continue;
+            }
+            let dir = repair_root.join(order_id);
+            if dir.exists() {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
     Ok(backup)
 }
 
@@ -5526,6 +6511,15 @@ pub fn load_demo_data(pool: &SqlitePool, auth: &AuthContext) -> Result<()> {
     )?;
     finish_repair(pool, auth, &r1, 80000)?;
     pay_repair(pool, auth, &r1, 80000, PaymentMethod::Wechat)?;
+    let demo_inspection: Vec<InspectionItemInput> = INSPECTION_ITEMS
+        .iter()
+        .map(|(key, _)| InspectionItemInput {
+            key: (*key).to_string(),
+            result: InspectionResult::Pass,
+            note: String::new(),
+        })
+        .collect();
+    save_repair_inspection(pool, auth, &r1, &demo_inspection, "演示数据验机通过")?;
     pickup_repair(pool, auth, &r1)?;
 
     // 5B. 维修工单：待取机（已收定金 ¥100，待收余额 ¥180）

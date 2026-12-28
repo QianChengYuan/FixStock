@@ -108,6 +108,40 @@ pub enum Task {
         auth: AuthContext,
         id: String,
     },
+    AddRepairAttachment {
+        auth: AuthContext,
+        id: String,
+        stage: AttachmentStage,
+        file_name: String,
+        bytes: Vec<u8>,
+        note: String,
+    },
+    DeleteRepairAttachment {
+        auth: AuthContext,
+        id: String,
+        attachment_id: String,
+    },
+    PreviewRepairAttachment {
+        auth: AuthContext,
+        id: String,
+        attachment_id: String,
+    },
+    AddManualRepairLog {
+        auth: AuthContext,
+        id: String,
+        content: String,
+    },
+    VoidRepairEvent {
+        auth: AuthContext,
+        id: String,
+        event_id: String,
+    },
+    SaveRepairInspection {
+        auth: AuthContext,
+        id: String,
+        items: Vec<InspectionItemInput>,
+        remark: String,
+    },
     PurchaseList {
         auth: AuthContext,
     },
@@ -410,6 +444,7 @@ pub enum ResultData {
     StocktakeItems(String, Vec<StocktakeItemRow>),
     PurchaseDetail(PurchaseDetail),
     SaleDetail(SaleDetail),
+    AttachmentPreview(AttachmentPreview),
     Dictionaries(Dictionaries),
     Expenses(Vec<IncomeExpenseRow>),
     Recycles(Vec<RecycleRow>),
@@ -570,6 +605,54 @@ fn handle(pool: &SqlitePool, task: Task) -> Result<ResultData> {
         }
         Task::RepairDetail { auth, id } => {
             ResultData::RepairDetail(service::repair_detail(pool, &auth, &id)?)
+        }
+        Task::AddRepairAttachment {
+            auth,
+            id,
+            stage,
+            file_name,
+            bytes,
+            note,
+        } => {
+            service::add_repair_attachment(pool, &auth, &id, stage, &file_name, &bytes, &note)?;
+            ResultData::Unit
+        }
+        Task::DeleteRepairAttachment {
+            auth,
+            id,
+            attachment_id,
+        } => {
+            service::delete_repair_attachment(pool, &auth, &id, &attachment_id)?;
+            ResultData::Unit
+        }
+        Task::PreviewRepairAttachment {
+            auth,
+            id,
+            attachment_id,
+        } => {
+            let preview = service::repair_attachment_preview(pool, &auth, &id, &attachment_id)?;
+            ResultData::AttachmentPreview(preview)
+        }
+        Task::AddManualRepairLog { auth, id, content } => {
+            service::add_manual_repair_log(pool, &auth, &id, &content)?;
+            ResultData::Unit
+        }
+        Task::VoidRepairEvent {
+            auth,
+            id,
+            event_id,
+        } => {
+            service::void_repair_event(pool, &auth, &id, &event_id)?;
+            ResultData::Unit
+        }
+        Task::SaveRepairInspection {
+            auth,
+            id,
+            items,
+            remark,
+        } => {
+            service::save_repair_inspection(pool, &auth, &id, &items, &remark)?;
+            ResultData::Unit
         }
         Task::PurchaseList { auth } => ResultData::Purchases(service::list_purchases(pool, &auth)?),
         Task::CreatePurchase {

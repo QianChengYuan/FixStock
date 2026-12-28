@@ -369,6 +369,177 @@ impl RepairRow {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttachmentStage {
+    IntakeAppearance,
+    FaultDisassembly,
+    RepairProcess,
+    CompletionHandover,
+}
+impl AttachmentStage {
+    pub const ALL: [Self; 4] = [
+        Self::IntakeAppearance,
+        Self::FaultDisassembly,
+        Self::RepairProcess,
+        Self::CompletionHandover,
+    ];
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::IntakeAppearance => "intake_appearance",
+            Self::FaultDisassembly => "fault_disassembly",
+            Self::RepairProcess => "repair_process",
+            Self::CompletionHandover => "completion_handover",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::IntakeAppearance => "接机外观",
+            Self::FaultDisassembly => "故障拆机",
+            Self::RepairProcess => "维修过程",
+            Self::CompletionHandover => "完工交机",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "intake_appearance" => Some(Self::IntakeAppearance),
+            "fault_disassembly" => Some(Self::FaultDisassembly),
+            "repair_process" => Some(Self::RepairProcess),
+            "completion_handover" => Some(Self::CompletionHandover),
+            _ => None,
+        }
+    }
+}
+
+pub const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct RepairAttachment {
+    pub id: String,
+    pub order_id: String,
+    pub stage: AttachmentStage,
+    pub rel_path: String,
+    pub original_name: String,
+    pub mime_type: String,
+    pub size_bytes: i64,
+    pub note: String,
+    pub uploaded_by: String,
+    pub uploaded_by_name: String,
+    pub uploaded_at: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct TimelineEntry {
+    pub id: String,
+    pub kind: String,
+    pub action: String,
+    pub content: String,
+    pub operator: String,
+    pub created_at: String,
+    pub voided: bool,
+}
+
+/// 原生附件预览所需的信息与已校验的本地绝对路径。
+#[derive(Clone, Debug)]
+pub struct AttachmentPreview {
+    pub attachment_id: String,
+    pub order_no: String,
+    pub stage: AttachmentStage,
+    pub original_name: String,
+    pub mime_type: String,
+    pub size_bytes: i64,
+    pub note: String,
+    pub uploaded_by_name: String,
+    pub uploaded_at: String,
+    /// 由服务层校验归属、路径合法性并写入预览审计后返回。
+    pub path: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InspectionResult {
+    Pass,
+    Fail,
+    NotApplicable,
+}
+impl InspectionResult {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+            Self::NotApplicable => "not_applicable",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pass => "通过",
+            Self::Fail => "不通过",
+            Self::NotApplicable => "不适用",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "pass" => Some(Self::Pass),
+            "fail" => Some(Self::Fail),
+            "not_applicable" => Some(Self::NotApplicable),
+            _ => None,
+        }
+    }
+}
+
+pub const INSPECTION_ITEMS: &[(&str, &str)] = &[
+    ("appearance", "外观划痕"),
+    ("screen", "屏幕显示/触控"),
+    ("call_signal", "通话/信号"),
+    ("charging_port", "充电/数据口"),
+    ("buttons", "按键"),
+    ("camera", "摄像头"),
+    ("speaker", "扬声器/听筒"),
+    ("wifi_bluetooth", "Wi-Fi/蓝牙"),
+    ("account_logout", "账号退出/数据"),
+    ("cleaning", "清洁"),
+    ("accessories", "随机配件归还"),
+];
+
+#[derive(Clone, Debug)]
+pub struct InspectionItemInput {
+    pub key: String,
+    pub result: InspectionResult,
+    pub note: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct InspectionItemRow {
+    pub key: String,
+    pub label: String,
+    pub result: InspectionResult,
+    pub note: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct InspectionSnapshot {
+    pub id: String,
+    pub order_id: String,
+    pub inspector: String,
+    pub inspector_name: String,
+    pub inspected_at: String,
+    pub result: String,
+    pub remark: String,
+    pub sealed: bool,
+    pub items: Vec<InspectionItemRow>,
+}
+impl InspectionSnapshot {
+    /// 已封存且存在完整明细视为已完成验机，否则为历史未验机草稿。
+    pub fn is_verified(&self) -> bool {
+        self.sealed && self.items.len() == INSPECTION_ITEMS.len()
+    }
+    pub fn result_label(&self) -> &'static str {
+        match self.result.as_str() {
+            "pass" => "通过",
+            "fail" => "不通过",
+            _ => "未完成",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RepairDetail {
     pub id: String,
@@ -397,6 +568,9 @@ pub struct RepairDetail {
     pub payments: Vec<PaymentRow>,
     pub warranty_end: Option<String>,
     pub logs: Vec<(String, String, String)>,
+    pub attachments: Vec<RepairAttachment>,
+    pub timeline: Vec<TimelineEntry>,
+    pub inspection: Option<InspectionSnapshot>,
 }
 #[derive(Clone, Debug)]
 pub struct PartUsageRow {

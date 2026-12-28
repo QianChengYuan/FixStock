@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use rusqlite::Connection;
 use crate::db::SqlitePool;
 use crate::domain::{
-    fmt_money, AuthContext, Cents, PaymentRow, PrintDocument, PrintPreview, PrintPreviewTable,
+    fmt_money, new_id, AuthContext, Cents, PaymentRow, PrintDocument, PrintPreview, PrintPreviewTable,
     PrintReady, RepairDetail, SaleDetail, StoreSettings,
 };
 use crate::error::{ensure, AppError, Result};
@@ -481,6 +481,7 @@ fn repair_pickup_body(detail: &RepairDetail, meta: &RepairPrintMeta, settings: &
             esc(&settings.warranty_terms)
         ),
     };
+    let inspection = repair_inspection_html(detail);
     format!(
         "{kv}\
          <div class=\"rule\"></div>\
@@ -491,6 +492,7 @@ fn repair_pickup_body(detail: &RepairDetail, meta: &RepairPrintMeta, settings: &
            <div class=\"row grand\"><span>待收余额</span><span>{due}</span></div>\
          </div>\
          {payments}\
+         {inspection}\
          {warranty}\
          <div class=\"note\">请在取机时当面检查设备外观、功能及配件；确认无误后签字。质保范围以门店质保条款为准，人为损坏、进水、私自拆修不在质保范围内。</div>\
          <div class=\"sign\"><span>客户签字：</span><span>取机日期：　　-　　-　　</span><span>门店经办人：</span></div>",
@@ -499,8 +501,47 @@ fn repair_pickup_body(detail: &RepairDetail, meta: &RepairPrintMeta, settings: &
         quote_totals = quote_totals_html(detail),
         rows = quote_rows_html(detail),
         payments = payments_html,
+        inspection = inspection,
         warranty = warranty,
     )
+}
+
+fn repair_inspection_html(detail: &RepairDetail) -> String {
+    let Some(insp) = detail.inspection.as_ref() else {
+        return "<div class=\"note\"><strong>交机验机</strong><br/>未验机：历史工单未强制补录交机验机清单。</div>".to_string();
+    };
+    if !insp.is_verified() {
+        return "<div class=\"note\"><strong>交机验机</strong><br/>尚未确认交机验机清单（待验机）。</div>".to_string();
+    }
+    let inspector = if insp.inspector_name.trim().is_empty() {
+        insp.inspector.as_str()
+    } else {
+        insp.inspector_name.as_str()
+    };
+    let remark = if insp.remark.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" · 备注：{}", esc(insp.remark.trim()))
+    };
+    let mut out = format!(
+        "<div class=\"rule\"></div><div class=\"note\"><strong>交机验机结论：{}</strong> · 验机人：{} · 时间：{}{}</div>",
+        esc(insp.result_label()),
+        esc(inspector),
+        esc(&fmt_time(&insp.inspected_at)),
+        remark
+    );
+    out.push_str("<table><thead><tr><th>验机项</th><th>结果</th><th>说明</th></tr></thead><tbody>");
+    for it in &insp.items {
+        let _ = write!(
+            out,
+            "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
+            esc(&it.label),
+            esc(it.result.label()),
+            esc(&it.note)
+        );
+    }
+    out.push_str("</tbody></table>");
+    out
 }
 
 fn sale_status_label(status: &str) -> &'static str {
@@ -741,6 +782,36 @@ fn preview_pickup(detail: &RepairDetail, meta: &RepairPrintMeta, settings: &Stor
     if let Some(table) = preview_payments(&detail.payments, true) {
         preview.tables.push(table);
     }
+    match detail.inspection.as_ref() {
+        Some(insp) if insp.is_verified() => {
+            let inspector = if insp.inspector_name.trim().is_empty() {
+                insp.inspector.clone()
+            } else {
+                insp.inspector_name.clone()
+            };
+            preview.notes.push(format!(
+                "交机验机结论：{}（验机人：{}，时间：{}）{}",
+                insp.result_label(),
+                inspector,
+                fmt_time(&insp.inspected_at),
+                if insp.remark.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" 备注：{}", insp.remark.trim())
+                }
+            ));
+            preview.tables.push(PrintPreviewTable {
+                columns: vec!["验机项".into(), "结果".into(), "说明".into()],
+                rows: insp
+                    .items
+                    .iter()
+                    .map(|it| vec![it.label.clone(), it.result.label().into(), it.note.clone()])
+                    .collect(),
+            });
+        }
+        Some(_) => preview.notes.push("交机验机：尚未确认交机验机清单（待验机）".into()),
+        None => preview.notes.push("交机验机：未验机（历史工单未强制补录）".into()),
+    }
     match &detail.warranty_end {
         Some(end) if !end.trim().is_empty() => {
             preview.notes.push(format!("质保有效期至：{}", fmt_time(end)));
@@ -810,7 +881,6 @@ pub fn prepare_print(
     settings: &StoreSettings,
     doc: &PrintDocument,
 ) -> Result<PrintReady> {
-    let _ = auth;
     let dir = prints_dir(pool)?;
     std::fs::create_dir_all(&dir)?;
     let (file_stem, html, title, preview) = match doc {
@@ -870,7 +940,13 @@ pub fn prepare_print(
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
         .collect();
-    let path = dir.join(format!("{safe}.html"));
+    // 每次打印使用独立文件，避免同一单据的并发预览互相覆盖（也避免测试并行时读到别人的文件）。
+    let unique: String = new_id()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(10)
+        .collect();
+    let path = dir.join(format!("{safe}-{unique}.html"));
     std::fs::write(&path, html)?;
     Ok(PrintReady { title: title.to_string(), path: path.display().to_string(), preview })
 }

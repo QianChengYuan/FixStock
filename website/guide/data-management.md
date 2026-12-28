@@ -29,7 +29,7 @@ FixStock 的数据存储在本机 SQLite 数据库中。设置页提供备份、
 
 - 点击顶栏 **备份** 或在设置页点击 **立即备份数据库**
 - 成功后会显示备份文件名，如 `fixstock_20261227_002843.db`
-- 备份为完整 SQLite 数据库，可在 SQLite 工具中校验或恢复
+- 备份为完整 SQLite 数据库，同时会把 `attachments/` 过程附件复制到同批次 `fixstock_…_attachments/` 目录，可在 SQLite 工具中校验或恢复
 
 ## 迁移数据目录
 
@@ -37,7 +37,7 @@ FixStock 的数据存储在本机 SQLite 数据库中。设置页提供备份、
 2. 在“数据目录”输入新路径，点击 **迁移并保存位置**
 3. 按提示重启软件生效
 
-迁移会移动数据库并保留原有数据，配置文件 `fixstock.config` 保存在程序目录。
+迁移会复制数据库与 `attachments` 附件目录并保留原有数据，配置文件 `fixstock.config` 保存在程序目录。
 
 ## 载入测试数据
 
@@ -98,13 +98,16 @@ FixStock 的数据存储在本机 SQLite 数据库中。设置页提供备份、
 
 ## 恢复备份
 
+过程照片保存在数据目录的 `attachments/repair/<工单ID>/` 下，与数据库分开存储；备份时两者会同步复制到同一批次目录。
+
 如需恢复到某个备份：
 
 1. 退出 FixStock
-2. 备份当前 `fixstock.db`（防止二次覆盖）
-3. 在 `backups/` 中找到目标备份文件
-4. 将其复制为当前数据目录的 `fixstock.db`（覆盖前确保程序已关闭）
-5. 重新启动 FixStock 并检查数据
+2. 备份当前 `fixstock.db` 与 `attachments/`（防止二次覆盖）
+3. 在 `backups/` 中找到目标备份文件，以及同名的 `fixstock_…_attachments/` 附件目录
+4. 将目标 `.db` 复制为当前数据目录的 `fixstock.db`（覆盖前确保程序已关闭）
+5. 将 `fixstock_…_attachments/` 中的内容复制到当前数据目录的 `attachments/`（保持 `repair/<工单ID>/` 结构）
+6. 重新启动 FixStock 并检查数据；若只需恢复数据库，请确认仍保留原附件目录或接受过程照片不可用
 
 > [!WARNING]
 > 不要只覆盖 WAL 文件；如需清理旧 WAL，请一并移除同名 `-wal`、`-shm` 文件后再启动。
