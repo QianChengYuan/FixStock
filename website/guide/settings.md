@@ -65,4 +65,4 @@ description: FixStock 设置页：账号安全、门店参数、用户管理、�
 
 ## 数据与备份
 
-详见 [数据、备份与清空](/guide/data-management)。
+详见 [数据、备份与清空](/guide/data-management)。数据库与 `attachments` 过程附件目录需保持一致存放，备份/迁移会同步复制两者。
