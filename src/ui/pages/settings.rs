@@ -578,13 +578,13 @@ impl App {
                     .w_full()
                     .gap(px(2.))
                     .child(
-                        Label::new("自动备份：启动时检查，超过 24 小时未备份则自动备份，保留最近 7 份。")
+                        Label::new("自动备份：启动时检查，超过 24 小时未备份则自动备份，保留最近 7 份；备份时数据库与工单过程附件目录一并复制到同一批次，恢复时需同时保留 .db 与同名 _attachments 目录。")
                             .text_size(px(TEXT_MICRO))
                             .text_color(p.muted)
                             .w_full(),
                     )
                     .child(
-                        Label::new("迁移数据目录后需重启软件生效。")
+                        Label::new("迁移数据目录时会同步复制 attachments 附件目录，重启软件后生效；数据库与附件目录请保持存放在同一数据目录，分开备份时需确保两者一致。")
                             .text_size(px(TEXT_MICRO))
                             .text_color(p.muted)
                             .w_full(),

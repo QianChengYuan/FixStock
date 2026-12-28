@@ -206,6 +206,21 @@ pub fn audit(
     Ok(())
 }
 
+pub fn repair_event(
+    tx: &Transaction,
+    order_id: &str,
+    kind: &str,
+    action: &str,
+    content: &str,
+    operator: &str,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO repair_events(id,order_id,kind,action,content,operator,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![new_id(), order_id, kind, action, content, operator, now_str()],
+    )?;
+    Ok(())
+}
+
 pub fn load_status(tx: &Transaction, order_id: &str) -> Result<RepairStatus> {
     let s: String = tx.query_row(
         "SELECT status FROM repair_orders WHERE id=?1",

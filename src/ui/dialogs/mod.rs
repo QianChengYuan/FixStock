@@ -51,6 +51,12 @@ impl App {
             Some(self.consume_dialog(window, cx))
         } else if self.repair.show_payment {
             Some(self.payment_dialog(window, cx))
+        } else if self.repair.show_attachment {
+            Some(self.attachment_dialog(window, cx))
+        } else if self.repair.show_manual_log {
+            Some(self.manual_log_dialog(window, cx))
+        } else if self.repair.show_inspection {
+            Some(self.inspection_dialog(window, cx))
         } else if self.purchase.show_purchase {
             Some(self.purchase_dialog(window, cx))
         } else if self.sale.show_sale_customer_picker {

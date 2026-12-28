@@ -13,6 +13,18 @@ fn admin(pool: &SqlitePool) -> AuthContext {
     service::login(pool, "admin", "admin123").unwrap()
 }
 
+fn complete_inspection(pool: &SqlitePool, auth: &AuthContext, order_id: &str) {
+    let items: Vec<InspectionItemInput> = INSPECTION_ITEMS
+        .iter()
+        .map(|(key, _)| InspectionItemInput {
+            key: (*key).to_string(),
+            result: InspectionResult::Pass,
+            note: String::new(),
+        })
+        .collect();
+    service::save_repair_inspection(pool, auth, order_id, &items, "").unwrap();
+}
+
 #[test]
 fn money_parse_and_format() {
     assert_eq!(parse_money_cents("¥1,234.50"), Some(123450));
@@ -143,6 +155,7 @@ fn repair_and_inventory_flow() {
         .expect("repair should be listed");
     assert_eq!(row.display_fee(), 38000);
     service::pay_repair(&pool, &auth, &order, 38000, PaymentMethod::Wechat).unwrap();
+    complete_inspection(&pool, &auth, &order);
     service::pickup_repair(&pool, &auth, &order).unwrap();
 
     let detail = service::repair_detail(&pool, &auth, &order).unwrap();
@@ -206,6 +219,7 @@ fn repair_zero_fee_finish_requires_pickup() {
     assert_eq!(detail.status, RepairStatus::Ready);
     assert_eq!(detail.final_fee, 0);
     assert_eq!(detail.paid, 0);
+    complete_inspection(&pool, &auth, &order);
     service::pickup_repair(&pool, &auth, &order).unwrap();
     let detail = service::repair_detail(&pool, &auth, &order).unwrap();
     assert_eq!(detail.status, RepairStatus::Done);
@@ -314,6 +328,7 @@ fn repair_auto_outbound_and_pickup_flow() {
         service::repair_detail(&pool, &auth, &order).unwrap().status,
         RepairStatus::Ready
     );
+    complete_inspection(&pool, &auth, &order);
     service::pickup_repair(&pool, &auth, &order).unwrap();
     let detail = service::repair_detail(&pool, &auth, &order).unwrap();
     assert_eq!(detail.status, RepairStatus::Done);
@@ -944,6 +959,7 @@ fn repair_guards_reports_and_export() {
         service::repair_detail(&pool, &auth, &order).unwrap().status,
         RepairStatus::Ready
     );
+    complete_inspection(&pool, &auth, &order);
     service::pickup_repair(&pool, &auth, &order).unwrap();
     let detail = service::repair_detail(&pool, &auth, &order).unwrap();
     assert_eq!(detail.status, RepairStatus::Done);
@@ -2430,6 +2446,7 @@ fn print_documents_render_business_data_and_store_header() {
     .unwrap();
     service::finish_repair(&pool, &auth, &order, 38000).unwrap();
     service::pay_repair(&pool, &auth, &order, 38000, PaymentMethod::Cash).unwrap();
+    complete_inspection(&pool, &auth, &order);
     service::pickup_repair(&pool, &auth, &order).unwrap();
 
     let intake = fixstock::print::prepare_print(
@@ -2714,6 +2731,7 @@ fn quote_discount_and_warranty_free_flow() {
     service::confirm_quote(&pool, &auth, &order).unwrap();
     service::finish_repair(&pool, &auth, &order, 37000).unwrap();
     service::pay_repair(&pool, &auth, &order, 37000, PaymentMethod::Cash).unwrap();
+    complete_inspection(&pool, &auth, &order);
     service::pickup_repair(&pool, &auth, &order).unwrap();
     let done = service::repair_detail(&pool, &auth, &order).unwrap();
     assert!(done.warranty_end.is_some());
@@ -2776,6 +2794,7 @@ fn quote_discount_and_warranty_free_flow() {
     assert_eq!(wf.final_fee, 0);
     assert_eq!(wf.paid, 0);
     assert!(service::pay_repair(&pool, &auth, &warranty_order, 100, PaymentMethod::Cash).is_err());
+    complete_inspection(&pool, &auth, &warranty_order);
     service::pickup_repair(&pool, &auth, &warranty_order).unwrap();
     assert_eq!(
         service::repair_detail(&pool, &auth, &warranty_order).unwrap().status,
@@ -2828,4 +2847,369 @@ fn mixed_payments_shift_close_and_purchase_payable() {
     assert_eq!(refund_total, 2500);
     assert_eq!(refund_kinds, 2);
     let _ = std::fs::remove_file(path);
+}
+
+fn make_ready_order(pool: &SqlitePool, auth: &AuthContext, imei: &str, fee: Cents) -> String {
+    let model = service::list_models(pool).unwrap().remove(0);
+    let draft = RepairDraft {
+        customer_name: "留痕测试客户".into(),
+        phone: "13800001111".into(),
+        model_id: model.id,
+        imei: imei.into(),
+        fault_desc: "过程留痕与验机测试".into(),
+    };
+    let id = service::create_repair(pool, auth, &draft).unwrap();
+    service::start_inspect(pool, auth, &id).unwrap();
+    service::set_quote(
+        pool,
+        auth,
+        &id,
+        &[QuoteItem {
+            part_id: None,
+            name: "工时费".into(),
+            qty: 1,
+            unit_price: fee,
+            is_labor: true,
+        }],
+    )
+    .unwrap();
+    service::confirm_quote(pool, auth, &id).unwrap();
+    service::finish_repair(pool, auth, &id, fee).unwrap();
+    id
+}
+
+#[test]
+fn repair_traceability_attachments_validation_preview_delete_and_restart() {
+    let (pool, path) = test_pool();
+    let auth = admin(&pool);
+    let order = make_ready_order(&pool, &auth, "TRACE-ATT-001", 0);
+    let png: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+    let jpg: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 4, 5, 6];
+    let webp: &[u8] = b"RIFF\x10\x00\x00\x00WEBPVP8 1234";
+
+    for (stage, name, bytes, note) in [
+        (AttachmentStage::IntakeAppearance, "intake.png", png, "接机外观"),
+        (AttachmentStage::FaultDisassembly, "fault.jpg", jpg, "拆机划痕"),
+        (AttachmentStage::RepairProcess, "repair.webp", webp, "更换屏幕"),
+        (AttachmentStage::CompletionHandover, "final.png", png, "完工交机"),
+    ] {
+        service::add_repair_attachment(&pool, &auth, &order, stage, name, bytes, note).unwrap();
+    }
+    let list = service::list_repair_attachments(&pool, &auth, &order).unwrap();
+    assert_eq!(list.len(), 4);
+    assert_eq!(list[0].stage, AttachmentStage::IntakeAppearance);
+    assert!(list
+        .iter()
+        .all(|a| a.rel_path.starts_with(&format!("attachments/repair/{order}/")) && !a.rel_path.starts_with('/')));
+    assert!(list.iter().any(|a| a.stage == AttachmentStage::CompletionHandover && a.note == "完工交机"));
+
+    // 非法类型、伪造扩展名、空文件、超限文件均拒绝且无残留。
+    assert!(service::add_repair_attachment(&pool, &auth, &order, AttachmentStage::RepairProcess, "a.gif", png, "").is_err());
+    assert!(service::add_repair_attachment(&pool, &auth, &order, AttachmentStage::RepairProcess, "fake.png", jpg, "").is_err());
+    assert!(service::add_repair_attachment(&pool, &auth, &order, AttachmentStage::RepairProcess, "empty.png", &[], "").is_err());
+    let mut huge = vec![0u8; MAX_ATTACHMENT_BYTES + 1];
+    huge[..8].copy_from_slice(&png[..8]);
+    assert!(service::add_repair_attachment(&pool, &auth, &order, AttachmentStage::RepairProcess, "huge.png", &huge, "").is_err());
+    assert_eq!(service::list_repair_attachments(&pool, &auth, &order).unwrap().len(), 4);
+
+    // 预览写审计，返回受控路径；重启后仍可读取。
+    let first = list[0].clone();
+    let preview_path = service::preview_repair_attachment(&pool, &auth, &order, &first.id).unwrap();
+    assert!(preview_path.is_file());
+    let other_order = make_ready_order(&pool, &auth, "TRACE-ATT-002", 0);
+    assert!(service::preview_repair_attachment(&pool, &auth, &other_order, &first.id).is_err());
+    assert!(service::delete_repair_attachment(&pool, &auth, &other_order, &first.id).is_err());
+
+    // 权限：非工程师/管理员不可维护；仅管理员可删除附件。
+    let clerk = AuthContext {
+        user_id: auth.user_id.clone(),
+        username: "clerk".into(),
+        role: Role::Clerk,
+    };
+    assert!(service::add_repair_attachment(&pool, &clerk, &order, AttachmentStage::RepairProcess, "c.png", png, "").is_err());
+    assert!(service::add_manual_repair_log(&pool, &clerk, &order, "越权日志").is_err());
+    let tech = AuthContext {
+        user_id: auth.user_id.clone(),
+        username: "tech".into(),
+        role: Role::Technician,
+    };
+    assert!(service::delete_repair_attachment(&pool, &tech, &order, &first.id).is_err());
+
+    drop(pool);
+    let pool2 = init_pool(&path).unwrap();
+    let auth2 = admin(&pool2);
+    let list2 = service::list_repair_attachments(&pool2, &auth2, &order).unwrap();
+    assert_eq!(list2.len(), 4);
+    assert!(service::preview_repair_attachment(&pool2, &auth2, &order, &first.id).unwrap().is_file());
+
+    let audit_counts = |action: &str| -> i64 {
+        let conn = pool2.get().unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM audit_logs WHERE action=?1",
+            [action],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert!(audit_counts("add_repair_attachment") >= 4);
+    assert!(audit_counts("preview_repair_attachment") >= 2);
+
+    service::delete_repair_attachment(&pool2, &auth2, &order, &first.id).unwrap();
+    assert_eq!(service::list_repair_attachments(&pool2, &auth2, &order).unwrap().len(), 3);
+    assert!(!preview_path.exists());
+    assert_eq!(audit_counts("delete_repair_attachment"), 1);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap().join("attachments/repair").join(&order));
+    let _ = std::fs::remove_dir_all(path.parent().unwrap().join("attachments/repair").join(&other_order));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn repair_traceability_timeline_manual_log_and_void_audit() {
+    let (pool, path) = test_pool();
+    let auth = admin(&pool);
+    let order = make_ready_order(&pool, &auth, "TRACE-LOG-001", 0);
+
+    let timeline = service::repair_timeline(&pool, &auth, &order).unwrap();
+    let actions: Vec<String> = timeline.iter().map(|e| e.action.clone()).collect();
+    for expected in ["create", "inspect", "quote", "confirm_quote", "finish"] {
+        assert!(actions.iter().any(|a| a == expected), "missing action {expected}");
+    }
+    assert!(timeline.iter().any(|e| e.kind == "legacy" && e.action == "status_change"));
+
+    let log_id = service::add_manual_repair_log(&pool, &auth, &order, "手工记录：更换屏幕胶").unwrap();
+    let manual = service::repair_timeline(&pool, &auth, &order)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.id == log_id)
+        .unwrap();
+    assert_eq!(manual.kind, "manual");
+    assert_eq!(manual.content, "手工记录：更换屏幕胶");
+    assert!(!manual.operator.is_empty() && !manual.created_at.is_empty());
+    assert!(service::add_manual_repair_log(&pool, &auth, &order, "   ").is_err());
+
+    let clerk = AuthContext {
+        user_id: auth.user_id.clone(),
+        username: "clerk".into(),
+        role: Role::Clerk,
+    };
+    assert!(service::void_repair_event(&pool, &clerk, &order, &log_id).is_err());
+    service::void_repair_event(&pool, &auth, &order, &log_id).unwrap();
+    assert!(service::void_repair_event(&pool, &auth, &order, &log_id).is_err());
+    let after = service::repair_timeline(&pool, &auth, &order)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.id == log_id)
+        .unwrap();
+    assert!(after.voided);
+    assert_eq!(after.content, "手工记录：更换屏幕胶");
+    let conn = pool.get().unwrap();
+    let audit: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM audit_logs WHERE action='void_repair_event' AND entity_id=?1",
+            [&log_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(audit, 1);
+    drop(conn);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn repair_traceability_inspection_gate_snapshot_and_print() {
+    let (pool, path) = test_pool();
+    let auth = admin(&pool);
+    let order = make_ready_order(&pool, &auth, "TRACE-INSP-001", 1000);
+    service::pay_repair(&pool, &auth, &order, 1000, PaymentMethod::Cash).unwrap();
+
+    // 未验机禁止取机。
+    assert!(service::pickup_repair(&pool, &auth, &order).is_err());
+    let full: Vec<InspectionItemInput> = INSPECTION_ITEMS
+        .iter()
+        .map(|(key, _)| InspectionItemInput {
+            key: (*key).to_string(),
+            result: InspectionResult::Pass,
+            note: String::new(),
+        })
+        .collect();
+    // 缺失必需项拒绝保存。
+    assert!(service::save_repair_inspection(&pool, &auth, &order, &full[..5], "").is_err());
+    // 不通过未填说明拒绝保存。
+    let mut fail_no_note = full.clone();
+    fail_no_note[0].result = InspectionResult::Fail;
+    assert!(service::save_repair_inspection(&pool, &auth, &order, &fail_no_note, "").is_err());
+    // 不通过填写说明后可保存，取机时固化封存。
+    let mut items = full.clone();
+    items[0].result = InspectionResult::Fail;
+    items[0].note = "边框有划痕已拍照".into();
+    items[10].result = InspectionResult::NotApplicable;
+    service::save_repair_inspection(&pool, &auth, &order, &items, "客户现场确认").unwrap();
+    let before = service::repair_detail(&pool, &auth, &order).unwrap();
+    assert!(before.inspection.as_ref().map_or(false, |i| !i.is_verified()));
+    service::pickup_repair(&pool, &auth, &order).unwrap();
+    let done = service::repair_detail(&pool, &auth, &order).unwrap();
+    let insp = done.inspection.unwrap();
+    assert!(insp.is_verified());
+    assert_eq!(insp.result, "fail");
+    assert_eq!(insp.inspector, auth.user_id);
+    assert_eq!(insp.items.len(), 11);
+    assert_eq!(insp.remark, "客户现场确认");
+    let conn = pool.get().unwrap();
+    let audit: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM audit_logs WHERE action='pickup_inspection'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(audit, 1);
+    drop(conn);
+
+    let settings = service::load_settings(&pool).unwrap();
+    let pickup = fixstock::print::prepare_print(
+        &pool,
+        &auth,
+        &settings,
+        &PrintDocument::RepairPickup(order.clone()),
+    )
+    .unwrap();
+    let pickup_html = std::fs::read_to_string(&pickup.path).unwrap();
+    assert!(pickup_html.contains("交机验机结论：不通过"));
+    assert!(pickup_html.contains("外观划痕"));
+    assert!(pickup_html.contains("边框有划痕已拍照"));
+
+    // 已封存验机记录：工程师不可修改，管理员可修改且留审计。
+    let tech = AuthContext {
+        user_id: auth.user_id.clone(),
+        username: "tech".into(),
+        role: Role::Technician,
+    };
+    assert!(service::save_repair_inspection(&pool, &tech, &order, &full, "").is_err());
+    service::save_repair_inspection(&pool, &auth, &order, &full, "管理员复核").unwrap();
+    let conn = pool.get().unwrap();
+    let modify_audit: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM audit_logs WHERE action='modify_sealed_inspection'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(modify_audit, 1);
+    drop(conn);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn repair_traceability_backup_and_migrate_include_attachments() {
+    let (pool, path) = test_pool();
+    let auth = admin(&pool);
+    let order = make_ready_order(&pool, &auth, "TRACE-BAK-001", 0);
+    let png: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 9, 9, 9];
+    let att_id = service::add_repair_attachment(&pool, &auth, &order, AttachmentStage::RepairProcess, "bak.png", png, "备份测试").unwrap();
+    let rel = service::list_repair_attachments(&pool, &auth, &order)
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == att_id)
+        .unwrap()
+        .rel_path;
+    let backup = service::backup_now(&pool).unwrap();
+    let stem = backup.trim_end_matches(".db");
+    let backup_att = path
+        .parent()
+        .unwrap()
+        .join("backups")
+        .join(format!("{stem}_attachments"))
+        .join(rel.trim_start_matches("attachments/"));
+    assert!(backup_att.is_file());
+
+    let target = std::env::temp_dir().join(format!("fixstock_migrate_{}", new_id()));
+    service::migrate_data_dir(&pool, &auth, target.to_string_lossy().as_ref()).unwrap();
+    assert!(target.join("fixstock.db").is_file());
+    assert!(target.join(&rel).is_file());
+    let _ = std::fs::remove_dir_all(&target);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap().join("attachments/repair").join(&order));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn repair_traceability_migration_014_compatible_with_legacy_orders() {
+    let path = std::env::temp_dir().join(format!("fixstock_legacy_{}.db", new_id()));
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);",
+        )
+        .unwrap();
+        let migs: &[(i64, &str)] = &[
+            (1, include_str!("../migrations/001_init.sql")),
+            (2, include_str!("../migrations/002_indexes.sql")),
+            (3, include_str!("../migrations/003_seed.sql")),
+            (4, include_str!("../migrations/004_design_extend.sql")),
+            (5, include_str!("../migrations/005_design_seed.sql")),
+            (6, include_str!("../migrations/006_part_sequence.sql")),
+            (7, include_str!("../migrations/007_base_materials.sql")),
+            (8, include_str!("../migrations/008_full_models.sql")),
+            (9, include_str!("../migrations/009_repair_projects_full.sql")),
+            (10, include_str!("../migrations/010_repair_model_brands.sql")),
+            (11, include_str!("../migrations/011_recycle_complete.sql")),
+            (12, include_str!("../migrations/012_quote_discount_warranty.sql")),
+            (13, include_str!("../migrations/013_shift_payable.sql")),
+        ];
+        for (v, sql) in migs {
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations(version,applied_at) VALUES(?1,'2026-01-01T00:00:00+08:00')",
+                [v],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO customers(id,name,phone,created_at) VALUES('legacy-cust','历史客户','13800000000','2026-01-01T00:00:00+08:00')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO repair_orders(id,order_no,customer_id,fault_desc,status,quoted_fee,final_fee,created_at,updated_at)
+             VALUES('legacy-order','LX0001','legacy-cust','历史工单','ready',0,0,'2026-01-01T00:00:00+08:00','2026-01-01T00:00:00+08:00')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO repair_logs(id,order_id,from_status,to_status,operator,note,created_at)
+             VALUES('legacy-log','legacy-order','pending','ready',NULL,'历史完工','2026-01-02T00:00:00+08:00')",
+            [],
+        )
+        .unwrap();
+    }
+    let pool = init_pool(&path).unwrap();
+    let auth = admin(&pool);
+    let conn = pool.get().unwrap();
+    let v14: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM schema_migrations WHERE version=14",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(v14, 1);
+    for table in ["repair_attachments", "repair_events", "repair_inspections", "repair_inspection_items"] {
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                [table],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(exists, 1, "missing table {table}");
+    }
+    drop(conn);
+    let detail = service::repair_detail(&pool, &auth, "legacy-order").unwrap();
+    assert_eq!(detail.status, RepairStatus::Ready);
+    assert!(detail.inspection.is_none());
+    assert!(detail
+        .timeline
+        .iter()
+        .any(|e| e.kind == "legacy" && e.content.contains("历史完工")));
+    assert!(service::pickup_repair(&pool, &auth, "legacy-order").is_err());
+    let _ = std::fs::remove_file(&path);
 }

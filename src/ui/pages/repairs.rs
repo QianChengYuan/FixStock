@@ -445,6 +445,11 @@ impl App {
             .session.auth
             .as_ref()
             .map_or(false, |a| a.role == AppRole::Admin);
+        let can_maintain_trace = self
+            .session
+            .auth
+            .as_ref()
+            .map_or(false, |a| matches!(a.role, AppRole::Admin | AppRole::Technician));
         let mut header = h_flex()
             .w_full()
             .items_center()
@@ -682,28 +687,126 @@ impl App {
                     );
                 }
             }
-            body = body.child(Label::new("进度时间轴").text_size(px(TEXT_MICRO)).text_color(p.muted));
-            for (from, to, note) in d.logs.iter().rev().take(6) {
-                let from_label = if from.is_empty() {
-                    "新建".to_string()
-                } else {
-                    RepairStatus::parse(from).label().to_string()
-                };
-                let to_label = RepairStatus::parse(to).label();
+            body = body.child(Label::new("交机验机").text_size(px(TEXT_MICRO)).text_color(p.muted));
+            match d.inspection.as_ref() {
+                Some(insp) if insp.is_verified() => {
+                    let inspector = if insp.inspector_name.trim().is_empty() { &insp.inspector } else { &insp.inspector_name };
+                    body = body.child(
+                        Label::new(format!(
+                            "已验机 · 结论：{} · 验机人：{} · 时间：{}",
+                            insp.result_label(),
+                            inspector,
+                            insp.inspected_at.chars().take(19).collect::<String>()
+                        ))
+                        .text_size(px(TEXT_MICRO))
+                        .text_color(if insp.result == "fail" { p.warning } else { p.success }),
+                    );
+                    if !insp.remark.trim().is_empty() {
+                        body = body.child(Label::new(format!("备注：{}", insp.remark)).text_size(px(TEXT_MICRO)).text_color(p.muted));
+                    }
+                    for it in &insp.items {
+                        body = body.child(
+                            Label::new(format!("{} · {}{}", it.label, it.result.label(), if it.note.trim().is_empty() { String::new() } else { format!("（{}）", it.note) }))
+                                .text_size(px(TEXT_MICRO))
+                                .text_color(if it.result == InspectionResult::Fail { p.warning } else { p.muted }),
+                        );
+                    }
+                }
+                Some(_) => {
+                    body = body.child(Label::new("已保存验机草稿，取机时固化封存").text_size(px(TEXT_MICRO)).text_color(p.warning));
+                }
+                None => {
+                    let text = if status == RepairStatus::Done { "未验机（历史工单）" } else { "尚未填写交机验机清单" };
+                    body = body.child(Label::new(text).text_size(px(TEXT_MICRO)).text_color(p.muted));
+                }
+            }
+            body = body.child(Label::new(format!("过程照片（{}）", d.attachments.len())).text_size(px(TEXT_MICRO)).text_color(p.muted));
+            if d.attachments.is_empty() {
+                body = body.child(Label::new("暂未上传过程照片").text_size(px(TEXT_MICRO)).text_color(p.muted));
+            }
+            for att in &d.attachments {
+                let order_id_att = r.id.clone();
+                let att_id = att.id.clone();
+                let order_id_prev = r.id.clone();
+                let att_id_prev = att.id.clone();
+                let mut right = h_flex().items_center().gap(px(4.)).flex_shrink_0();
+                right = right.child(
+                    Button::new(format!("att-preview-{}", att.id))
+                        .ghost()
+                        .small()
+                        .label("预览")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(auth) = this.session.auth.clone() {
+                                this.send(Task::PreviewRepairAttachment { auth, id: order_id_prev.clone(), attachment_id: att_id_prev.clone() });
+                            }
+                            cx.notify();
+                        })),
+                );
+                if is_admin {
+                    right = right.child(
+                        Button::new(format!("att-del-{}", att.id))
+                            .ghost()
+                            .small()
+                            .label("删除")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(auth) = this.session.auth.clone() {
+                                    this.send(Task::DeleteRepairAttachment { auth, id: order_id_att.clone(), attachment_id: att_id.clone() });
+                                }
+                                this.reload_selected_detail(window, cx);
+                                cx.notify();
+                            })),
+                    );
+                }
                 body = body.child(
                     h_flex()
                         .w_full()
+                        .items_center()
+                        .justify_between()
                         .gap(px(6.))
-                        .items_start()
-                        .child(Label::new("●").flex_shrink_0().text_size(px(9.)).text_color(p.primary))
                         .child(
-                            Label::new(format!("{from_label} → {to_label} · {note}"))
+                            Label::new(format!("[{}] {} {}", att.stage.label(), att.original_name, att.note))
                                 .flex_1()
                                 .min_w(px(0.))
+                                .truncate()
                                 .text_size(px(TEXT_MICRO))
-                                .text_color(p.muted),
-                        ),
+                                .text_color(p.text),
+                        )
+                        .child(right),
                 );
+            }
+            body = body.child(Label::new("过程时间轴").text_size(px(TEXT_MICRO)).text_color(p.muted));
+            if d.timeline.is_empty() {
+                for (from, to, note) in d.logs.iter().rev().take(10) {
+                    let from_label = if from.is_empty() { "新建".to_string() } else { RepairStatus::parse(from).label().to_string() };
+                    let to_label = RepairStatus::parse(to).label();
+                    body = body.child(
+                        Label::new(format!("{from_label} → {to_label} · {note}"))
+                            .text_size(px(TEXT_MICRO))
+                            .text_color(p.muted),
+                    );
+                }
+            } else {
+                for e in d.timeline.iter().rev().take(30) {
+                    let kind = match e.kind.as_str() {
+                        "manual" => "手工",
+                        "legacy" => "历史",
+                        _ => "自动",
+                    };
+                    let voided = if e.voided { "（已作废）" } else { "" };
+                    body = body.child(
+                        Label::new(format!(
+                            "{} · {} · {} · {}{}",
+                            e.created_at.chars().take(19).collect::<String>(),
+                            kind,
+                            e.operator,
+                            e.content,
+                            voided
+                        ))
+                        .text_size(px(TEXT_MICRO))
+                        .text_color(if e.voided { p.muted } else { p.text })
+                        .w_full(),
+                    );
+                }
             }
         } else {
             body = body.child(
@@ -754,6 +857,34 @@ impl App {
                     cx.notify();
                 })),
         );
+        if can_maintain_trace && matches!(status, RepairStatus::Pending | RepairStatus::Inspect | RepairStatus::Quoted | RepairStatus::Repairing | RepairStatus::Ready) {
+            action_row = action_row.child(
+                Button::new("act-attachment")
+                    .ghost()
+                    .label("上传照片")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_attachment_dialog(window, cx);
+                    })),
+            );
+            action_row = action_row.child(
+                Button::new("act-manual-log")
+                    .ghost()
+                    .label("手工日志")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_manual_log_dialog(window, cx);
+                    })),
+            );
+        }
+        if can_maintain_trace && status == RepairStatus::Ready {
+            action_row = action_row.child(
+                Button::new("act-inspection")
+                    .ghost()
+                    .label("交机验机")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_inspection_dialog(window, cx);
+                    })),
+            );
+        }
 
         if status == RepairStatus::Pending {
             let rid_start = rid.clone();
@@ -876,6 +1007,18 @@ impl App {
                                 "尚有未收尾款 {}，请先收清后再确认取机",
                                 fmt_money(due)
                             ));
+                            cx.notify();
+                            return;
+                        }
+                        let has_inspection = this
+                            .repair
+                            .detail
+                            .as_ref()
+                            .and_then(|d| d.inspection.as_ref())
+                            .map(|i| i.items.len() == INSPECTION_ITEMS.len())
+                            .unwrap_or(false);
+                        if !has_inspection {
+                            this.toast.error("取机前请先完成并保存交机验机清单");
                             cx.notify();
                             return;
                         }

@@ -1095,3 +1095,313 @@ impl App {
             .into_any_element()
     }
 }
+
+impl App {
+    pub(crate) fn open_attachment_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut gpui_kit::Context<Self>,
+    ) {
+        self.ensure_input("att_file_path", "本地图片路径（JPG / PNG / WebP）", "", false, window, cx);
+        self.ensure_input("att_note", "附件备注（可选）", "", false, window, cx);
+        self.set_text("att_file_path", "", window, cx);
+        self.set_text("att_note", "", window, cx);
+        self.repair.attachment_stage = AttachmentStage::IntakeAppearance;
+        self.repair.show_attachment = true;
+        cx.notify();
+    }
+
+    pub(crate) fn attachment_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
+        let p = Palette::new(self.dark);
+        self.ensure_input("att_file_path", "本地图片路径（JPG / PNG / WebP）", "", false, window, cx);
+        self.ensure_input("att_note", "附件备注（可选）", "", false, window, cx);
+        let stage = self.repair.attachment_stage;
+        let body = v_flex()
+            .w_full()
+            .gap(px(10.))
+            .child(Label::new("过程阶段").text_size(px(TEXT_AUX)).text_color(p.muted))
+            .child(cycle_button(&p, stage.label().to_string(), cx.listener(|this, _, _, cx| {
+                let all = AttachmentStage::ALL;
+                let idx = all.iter().position(|s| *s == this.repair.attachment_stage).unwrap_or(0);
+                this.repair.attachment_stage = all[(idx + 1) % all.len()];
+                cx.notify();
+            })))
+            .child(Label::new("图片文件路径").text_size(px(TEXT_AUX)).text_color(p.muted))
+            .child(div().w_full().child(self.input_el("att_file_path")))
+            .child(Label::new("备注").text_size(px(TEXT_AUX)).text_color(p.muted))
+            .child(div().w_full().child(self.input_el("att_note")))
+            .child(
+                Label::new("仅支持 JPG / PNG / WebP，单个文件不超过 10MB；保存后托管到数据目录按工单隔离存放。")
+                    .text_size(px(TEXT_MICRO))
+                    .text_color(p.muted),
+            );
+        let footer = h_flex()
+            .w_full()
+            .justify_end()
+            .gap(px(8.))
+            .child(
+                Button::new("att-cancel")
+                    .secondary()
+                    .label("取消")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.repair.show_attachment = false;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("att-save")
+                    .primary()
+                    .label("上传附件")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let path = this.text("att_file_path", cx).trim().to_string();
+                        if path.is_empty() {
+                            this.toast.error("请输入图片文件路径");
+                            cx.notify();
+                            return;
+                        }
+                        let bytes = match std::fs::read(&path) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                this.toast.error(format!("读取图片失败：{e}"));
+                                cx.notify();
+                                return;
+                            }
+                        };
+                        let file_name = std::path::Path::new(&path)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("image")
+                            .to_string();
+                        let note = this.text("att_note", cx);
+                        let Some(id) = this.repair.selected_repair.clone() else {
+                            this.toast.error("请先选择工单");
+                            cx.notify();
+                            return;
+                        };
+                        this.repair.show_attachment = false;
+                        if let Some(auth) = this.session.auth.clone() {
+                            this.send(Task::AddRepairAttachment {
+                                auth,
+                                id,
+                                stage: this.repair.attachment_stage,
+                                file_name,
+                                bytes,
+                                note,
+                            });
+                        }
+                        this.reload_selected_detail(window, cx);
+                        cx.notify();
+                    })),
+            );
+        self.modal_frame(cx, "上传过程照片", "按阶段记录接机外观 / 故障拆机 / 维修过程 / 完工交机", body, footer)
+            .into_any_element()
+    }
+
+    pub(crate) fn open_manual_log_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut gpui_kit::Context<Self>,
+    ) {
+        self.ensure_input("manual_log_content", "记录维修过程说明（不可篡改，作废留审计）", "", false, window, cx);
+        self.set_text("manual_log_content", "", window, cx);
+        self.repair.show_manual_log = true;
+        cx.notify();
+    }
+
+    pub(crate) fn manual_log_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
+        let p = Palette::new(self.dark);
+        self.ensure_input("manual_log_content", "记录维修过程说明（不可篡改，作废留审计）", "", false, window, cx);
+        let body = v_flex()
+            .w_full()
+            .gap(px(10.))
+            .child(Label::new("手工维修日志").text_size(px(TEXT_AUX)).text_color(p.text))
+            .child(div().w_full().child(self.input_el("manual_log_content")))
+            .child(
+                Label::new("日志保存后不可篡改，仅管理员可作废且会写入操作审计。")
+                    .text_size(px(TEXT_MICRO))
+                    .text_color(p.muted),
+            );
+        let footer = h_flex()
+            .w_full()
+            .justify_end()
+            .gap(px(8.))
+            .child(
+                Button::new("manual-log-cancel")
+                    .secondary()
+                    .label("取消")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.repair.show_manual_log = false;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("manual-log-save")
+                    .primary()
+                    .label("保存日志")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let content = this.text("manual_log_content", cx);
+                        if content.trim().is_empty() {
+                            this.toast.error("日志内容不能为空");
+                            cx.notify();
+                            return;
+                        }
+                        let Some(id) = this.repair.selected_repair.clone() else {
+                            this.toast.error("请先选择工单");
+                            cx.notify();
+                            return;
+                        };
+                        this.repair.show_manual_log = false;
+                        if let Some(auth) = this.session.auth.clone() {
+                            this.send(Task::AddManualRepairLog { auth, id, content });
+                        }
+                        this.reload_selected_detail(window, cx);
+                        cx.notify();
+                    })),
+            );
+        self.modal_frame(cx, "追加手工日志", "记录操作人与时间，显示在工单时间轴", body, footer)
+            .into_any_element()
+    }
+
+    pub(crate) fn open_inspection_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut gpui_kit::Context<Self>,
+    ) {
+        let existing = self
+            .repair
+            .detail
+            .as_ref()
+            .and_then(|d| d.inspection.clone());
+        let mut selection = vec![None; INSPECTION_ITEMS.len()];
+        for (idx, (key, _)) in INSPECTION_ITEMS.iter().enumerate() {
+            let note = existing
+                .as_ref()
+                .and_then(|i| i.items.iter().find(|it| it.key == *key))
+                .map(|it| it.note.clone())
+                .unwrap_or_default();
+            if let Some(it) = existing.as_ref().and_then(|i| i.items.iter().find(|it| it.key == *key)) {
+                selection[idx] = Some(it.result);
+            }
+            let input_key = format!("insp_note_{key}");
+            self.ensure_input(&input_key, "说明（不通过必填）", "", false, window, cx);
+            self.set_text(&input_key, &note, window, cx);
+        }
+        self.ensure_input("insp_remark", "验机备注（可选）", "", false, window, cx);
+        let remark = existing.as_ref().map(|i| i.remark.clone()).unwrap_or_default();
+        self.set_text("insp_remark", &remark, window, cx);
+        self.repair.inspection_selection = selection;
+        self.repair.show_inspection = true;
+        cx.notify();
+    }
+
+    pub(crate) fn inspection_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
+        let p = Palette::new(self.dark);
+        self.ensure_input("insp_remark", "验机备注（可选）", "", false, window, cx);
+        if self.repair.inspection_selection.len() != INSPECTION_ITEMS.len() {
+            self.repair.inspection_selection = vec![None; INSPECTION_ITEMS.len()];
+        }
+        let mut rows = v_flex().w_full().gap(px(6.));
+        for (idx, (key, label)) in INSPECTION_ITEMS.iter().enumerate() {
+            let input_key = format!("insp_note_{key}");
+            self.ensure_input(&input_key, "说明（不通过必填）", "", false, window, cx);
+            let current = self.repair.inspection_selection.get(idx).copied().flatten();
+            let result_text = current.map(|r| r.label().to_string()).unwrap_or_else(|| "请选择".into());
+            rows = rows.child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(Label::new(format!("{}. {}", idx + 1, label)).text_size(px(TEXT_AUX)).text_color(p.text).w(px(140.)))
+                    .child(cycle_button(
+                        &p,
+                        result_text,
+                        cx.listener(move |this, _, _, cx| {
+                            let next = match this.repair.inspection_selection.get(idx).copied().flatten() {
+                                None => Some(InspectionResult::Pass),
+                                Some(InspectionResult::Pass) => Some(InspectionResult::Fail),
+                                Some(InspectionResult::Fail) => Some(InspectionResult::NotApplicable),
+                                Some(InspectionResult::NotApplicable) => None,
+                            };
+                            if let Some(slot) = this.repair.inspection_selection.get_mut(idx) {
+                                *slot = next;
+                            }
+                            cx.notify();
+                        }),
+                    ))
+                    .child(div().flex_1().min_w(px(0.)).child(self.input_el(&input_key))),
+            );
+        }
+        let body = v_flex()
+            .w_full()
+            .gap(px(8.))
+            .child(Label::new("逐项选择检验结果；不通过必须填写说明。").text_size(px(TEXT_MICRO)).text_color(p.muted))
+            .child(div().w_full().max_h(px(380.)).overflow_scrollbar().child(rows))
+            .child(Label::new("验机备注").text_size(px(TEXT_AUX)).text_color(p.muted))
+            .child(div().w_full().child(self.input_el("insp_remark")));
+        let footer = h_flex()
+            .w_full()
+            .justify_end()
+            .gap(px(8.))
+            .child(
+                Button::new("insp-cancel")
+                    .secondary()
+                    .label("取消")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.repair.show_inspection = false;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("insp-save")
+                    .primary()
+                    .label("保存验机清单")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let mut items = Vec::with_capacity(INSPECTION_ITEMS.len());
+                        for (idx, (key, _)) in INSPECTION_ITEMS.iter().enumerate() {
+                            let Some(result) = this.repair.inspection_selection.get(idx).copied().flatten() else {
+                                this.toast.error("请逐项选择验机结果");
+                                cx.notify();
+                                return;
+                            };
+                            let note = this.text(&format!("insp_note_{key}"), cx);
+                            if result == InspectionResult::Fail && note.trim().is_empty() {
+                                this.toast.error("不通过项必须填写说明");
+                                cx.notify();
+                                return;
+                            }
+                            items.push(InspectionItemInput {
+                                key: (*key).to_string(),
+                                result,
+                                note,
+                            });
+                        }
+                        let remark = this.text("insp_remark", cx);
+                        let Some(id) = this.repair.selected_repair.clone() else {
+                            this.toast.error("请先选择工单");
+                            cx.notify();
+                            return;
+                        };
+                        this.repair.show_inspection = false;
+                        if let Some(auth) = this.session.auth.clone() {
+                            this.send(Task::SaveRepairInspection { auth, id, items, remark });
+                        }
+                        this.reload_selected_detail(window, cx);
+                        cx.notify();
+                    })),
+            );
+        self.modal_frame(cx, "交机验机清单", "取机前逐项确认设备状态并固化留存", body, footer)
+            .into_any_element()
+    }
+}
