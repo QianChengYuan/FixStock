@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use rusqlite::Connection;
 use crate::db::SqlitePool;
 use crate::domain::{
-    fmt_money, AuthContext, Cents, PaymentRow, PrintDocument, PrintPreview, PrintPreviewTable,
+    fmt_money, new_id, AuthContext, Cents, PaymentRow, PrintDocument, PrintPreview, PrintPreviewTable,
     PrintReady, RepairDetail, SaleDetail, StoreSettings,
 };
 use crate::error::{ensure, AppError, Result};
@@ -881,7 +881,6 @@ pub fn prepare_print(
     settings: &StoreSettings,
     doc: &PrintDocument,
 ) -> Result<PrintReady> {
-    let _ = auth;
     let dir = prints_dir(pool)?;
     std::fs::create_dir_all(&dir)?;
     let (file_stem, html, title, preview) = match doc {
@@ -941,7 +940,13 @@ pub fn prepare_print(
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
         .collect();
-    let path = dir.join(format!("{safe}.html"));
+    // 每次打印使用独立文件，避免同一单据的并发预览互相覆盖（也避免测试并行时读到别人的文件）。
+    let unique: String = new_id()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(10)
+        .collect();
+    let path = dir.join(format!("{safe}-{unique}.html"));
     std::fs::write(&path, html)?;
     Ok(PrintReady { title: title.to_string(), path: path.display().to_string(), preview })
 }

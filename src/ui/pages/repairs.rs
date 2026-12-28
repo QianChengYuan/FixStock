@@ -793,7 +793,11 @@ impl App {
                         _ => "自动",
                     };
                     let voided = if e.voided { "（已作废）" } else { "" };
-                    body = body.child(
+                    let mut row = h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
                         Label::new(format!(
                             "{} · {} · {} · {}{}",
                             e.created_at.chars().take(19).collect::<String>(),
@@ -804,8 +808,23 @@ impl App {
                         ))
                         .text_size(px(TEXT_MICRO))
                         .text_color(if e.voided { p.muted } else { p.text })
-                        .w_full(),
+                        .flex_1()
+                        .min_w(px(0.)),
                     );
+                    if is_admin && !e.voided {
+                        let event_id = e.id.clone();
+                        row = row.child(
+                            Button::new(format!("void-event-{event_id}"))
+                                .ghost()
+                                .small()
+                                .label("作废")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.repair.void_event_id = Some(event_id.clone());
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    body = body.child(row);
                 }
             }
         } else {
@@ -882,6 +901,19 @@ impl App {
                     .label("交机验机")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_inspection_dialog(window, cx);
+                    })),
+            );
+        }
+        let has_sealed_inspection = detail
+            .and_then(|d| d.inspection.as_ref())
+            .map_or(false, |i| i.sealed);
+        if is_admin && status == RepairStatus::Done && has_sealed_inspection {
+            action_row = action_row.child(
+                Button::new("act-inspection-admin-edit")
+                    .ghost()
+                    .label("修正验机")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_inspection_dialog_ex(window, cx, true);
                     })),
             );
         }

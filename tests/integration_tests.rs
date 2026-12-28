@@ -2368,6 +2368,42 @@ fn demo_data_and_selective_clear_flow() {
     assert_eq!(service::list_repairs(&pool, &auth, "", None).unwrap().len(), 3);
     assert_eq!(service::list_income_expenses(&pool, &auth).unwrap().len(), 3);
 
+    // 清空维修数据时，除数据库记录外，也要清理受管的过程照片目录。
+    let repairs = service::list_repairs(&pool, &auth, "", None).unwrap();
+    let repair_id = repairs[0].id.clone();
+    let png: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+    service::add_repair_attachment(
+        &pool,
+        &auth,
+        &repair_id,
+        AttachmentStage::RepairProcess,
+        "clear.png",
+        png,
+        "",
+    )
+    .unwrap();
+    let attached_dir = path
+        .parent()
+        .unwrap()
+        .join("attachments")
+        .join("repair")
+        .join(&repair_id);
+    assert!(attached_dir.is_dir());
+    // 只清维修工单：记录与受管附件目录一并清理，其他业务数据保留。
+    service::clear_business_data(
+        &pool,
+        &auth,
+        &ClearDataScope {
+            repairs: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!attached_dir.exists());
+    assert!(service::list_repairs(&pool, &auth, "", None).unwrap().is_empty());
+    assert_eq!(service::list_customers(&pool, "").unwrap().len(), 3);
+    assert_eq!(service::list_parts(&pool, "").unwrap().len(), 4);
+
     let _ = std::fs::remove_file(path);
 }
 
@@ -2916,8 +2952,17 @@ fn repair_traceability_attachments_validation_preview_delete_and_restart() {
     let first = list[0].clone();
     let preview_path = service::preview_repair_attachment(&pool, &auth, &order, &first.id).unwrap();
     assert!(preview_path.is_file());
+    // 原生预览复用受控路径校验，并返回展示所需的附件资料。
+    let native = service::repair_attachment_preview(&pool, &auth, &order, &first.id).unwrap();
+    assert_eq!(native.attachment_id, first.id);
+    assert_eq!(native.original_name, "intake.png");
+    assert_eq!(native.mime_type, "image/png");
+    assert_eq!(native.stage, AttachmentStage::IntakeAppearance);
+    assert_eq!(native.size_bytes, png.len() as i64);
+    assert_eq!(native.path, preview_path.to_string_lossy());
     let other_order = make_ready_order(&pool, &auth, "TRACE-ATT-002", 0);
     assert!(service::preview_repair_attachment(&pool, &auth, &other_order, &first.id).is_err());
+    assert!(service::repair_attachment_preview(&pool, &auth, &other_order, &first.id).is_err());
     assert!(service::delete_repair_attachment(&pool, &auth, &other_order, &first.id).is_err());
 
     // 权限：非工程师/管理员不可维护；仅管理员可删除附件。

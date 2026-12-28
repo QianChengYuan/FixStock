@@ -1275,6 +1275,15 @@ impl App {
         window: &mut Window,
         cx: &mut gpui_kit::Context<Self>,
     ) {
+        self.open_inspection_dialog_ex(window, cx, false);
+    }
+
+    pub(crate) fn open_inspection_dialog_ex(
+        &mut self,
+        window: &mut Window,
+        cx: &mut gpui_kit::Context<Self>,
+        admin_edit: bool,
+    ) {
         let existing = self
             .repair
             .detail
@@ -1298,6 +1307,7 @@ impl App {
         let remark = existing.as_ref().map(|i| i.remark.clone()).unwrap_or_default();
         self.set_text("insp_remark", &remark, window, cx);
         self.repair.inspection_selection = selection;
+        self.repair.inspection_admin_edit = admin_edit;
         self.repair.show_inspection = true;
         cx.notify();
     }
@@ -1360,6 +1370,7 @@ impl App {
                     .label("取消")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.repair.show_inspection = false;
+                        this.repair.inspection_admin_edit = false;
                         cx.notify();
                     })),
             )
@@ -1394,6 +1405,7 @@ impl App {
                             return;
                         };
                         this.repair.show_inspection = false;
+                        this.repair.inspection_admin_edit = false;
                         if let Some(auth) = this.session.auth.clone() {
                             this.send(Task::SaveRepairInspection { auth, id, items, remark });
                         }
@@ -1401,7 +1413,119 @@ impl App {
                         cx.notify();
                     })),
             );
-        self.modal_frame(cx, "交机验机清单", "取机前逐项确认设备状态并固化留存", body, footer)
-            .into_any_element()
+        let admin_edit = self.repair.inspection_admin_edit;
+        self.modal_frame(
+            cx,
+            if admin_edit { "修正交机验机记录" } else { "交机验机清单" },
+            if admin_edit {
+                "管理员修正已封存的验机记录；保存后写入审计并保留原封存状态"
+            } else {
+                "取机前逐项确认设备状态并固化留存"
+            },
+            body,
+            footer,
+        )
+        .into_any_element()
+    }
+
+    /// 管理员作废时间轴痕迹前的二次确认（不物理删除，作废后仍显示并保留审计）。
+    pub(crate) fn void_event_dialog(
+        &mut self,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> AnyElement {
+        let p = Palette::new(self.dark);
+        let Some(event_id) = self.repair.void_event_id.clone() else {
+            return div().into_any_element();
+        };
+        let event = self
+            .repair
+            .detail
+            .as_ref()
+            .and_then(|d| d.timeline.iter().find(|e| e.id == event_id))
+            .cloned();
+        let detail_line = match event.as_ref() {
+            Some(e) => format!(
+                "{} · {} · {}",
+                e.created_at.chars().take(19).collect::<String>(),
+                e.operator,
+                e.content
+            ),
+            None => format!("时间轴记录 {event_id}"),
+        };
+        let body = v_flex()
+            .w_full()
+            .gap(px(10.))
+            .child(
+                div()
+                    .w_full()
+                    .p(px(12.))
+                    .rounded(px(RADIUS_CONTROL))
+                    .border_1()
+                    .border_color(p.danger)
+                    .bg(p.danger.opacity(0.08))
+                    .child(
+                        Label::new("确认作废这条过程记录？")
+                            .text_size(px(TEXT_BODY))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(p.danger),
+                    )
+                    .child(
+                        Label::new(detail_line)
+                            .w_full()
+                            .text_size(px(TEXT_AUX))
+                            .text_color(p.text),
+                    )
+                    .child(
+                        Label::new("作废仅保留原始内容并标记作废人与时间，不会物理删除记录；该操作会写入操作审计。")
+                            .w_full()
+                            .text_size(px(TEXT_MICRO))
+                            .text_color(p.muted),
+                    ),
+            );
+        let footer = h_flex()
+            .w_full()
+            .justify_end()
+            .gap(px(8.))
+            .child(
+                Button::new("void-event-cancel")
+                    .secondary()
+                    .label("取消")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.repair.void_event_id = None;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("void-event-confirm")
+                    .danger()
+                    .label("确认作废")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let Some(id) = this.repair.selected_repair.clone() else {
+                            this.toast.error("请先选择工单");
+                            cx.notify();
+                            return;
+                        };
+                        let Some(event_id) = this.repair.void_event_id.take() else {
+                            return;
+                        };
+                        if let Some(auth) = this.session.auth.clone() {
+                            this.send(Task::VoidRepairEvent {
+                                auth,
+                                id,
+                                event_id,
+                            });
+                        }
+                        this.reload_selected_detail(window, cx);
+                        cx.notify();
+                    })),
+            );
+        self.modal_frame(
+            cx,
+            "作废过程记录",
+            "仅管理员可作废；记录保留为已作废痕迹并写入操作审计",
+            body,
+            footer,
+        )
+        .into_any_element()
     }
 }

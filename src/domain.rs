@@ -438,6 +438,22 @@ pub struct TimelineEntry {
     pub voided: bool,
 }
 
+/// 原生附件预览所需的信息与已校验的本地绝对路径。
+#[derive(Clone, Debug)]
+pub struct AttachmentPreview {
+    pub attachment_id: String,
+    pub order_no: String,
+    pub stage: AttachmentStage,
+    pub original_name: String,
+    pub mime_type: String,
+    pub size_bytes: i64,
+    pub note: String,
+    pub uploaded_by_name: String,
+    pub uploaded_at: String,
+    /// 由服务层校验归属、路径合法性并写入预览审计后返回。
+    pub path: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InspectionResult {
     Pass,

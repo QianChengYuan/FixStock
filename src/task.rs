@@ -444,6 +444,7 @@ pub enum ResultData {
     StocktakeItems(String, Vec<StocktakeItemRow>),
     PurchaseDetail(PurchaseDetail),
     SaleDetail(SaleDetail),
+    AttachmentPreview(AttachmentPreview),
     Dictionaries(Dictionaries),
     Expenses(Vec<IncomeExpenseRow>),
     Recycles(Vec<RecycleRow>),
@@ -629,8 +630,8 @@ fn handle(pool: &SqlitePool, task: Task) -> Result<ResultData> {
             id,
             attachment_id,
         } => {
-            let path = service::preview_repair_attachment(pool, &auth, &id, &attachment_id)?;
-            ResultData::Text(format!("附件路径：{}", path.display()))
+            let preview = service::repair_attachment_preview(pool, &auth, &id, &attachment_id)?;
+            ResultData::AttachmentPreview(preview)
         }
         Task::AddManualRepairLog { auth, id, content } => {
             service::add_manual_repair_log(pool, &auth, &id, &content)?;

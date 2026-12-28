@@ -111,6 +111,10 @@ pub(crate) struct RepairUi {
     pub(crate) attachment_stage: AttachmentStage,
     pub(crate) show_manual_log: bool,
     pub(crate) show_inspection: bool,
+    /// 管理员在已完成工单上修正已封存验机记录。
+    pub(crate) inspection_admin_edit: bool,
+    /// 管理员作废时间轴痕迹的二次确认（保存事件 id）。
+    pub(crate) void_event_id: Option<String>,
     pub(crate) inspection_selection: Vec<Option<InspectionResult>>,
     pub(crate) repair_step: usize,
     pub(crate) repair_form_model_idx: usize,
@@ -153,6 +157,8 @@ impl Default for RepairUi {
             attachment_stage: AttachmentStage::IntakeAppearance,
             show_manual_log: false,
             show_inspection: false,
+            inspection_admin_edit: false,
+            void_event_id: None,
             inspection_selection: vec![None; INSPECTION_ITEMS.len()],
             repair_step: 0,
             repair_form_model_idx: 0,

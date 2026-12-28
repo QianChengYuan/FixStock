@@ -403,13 +403,11 @@ pub fn add_repair_attachment(
     }
     let root = attachments_root(pool)?;
     let dir = root.join(order_id);
-    std::fs::create_dir_all(&dir)?;
     let id = new_id();
     let final_name = format!("{id}.{ext}");
     let rel_path = format!("attachments/repair/{order_id}/{final_name}");
     let final_path = dir.join(&final_name);
     let tmp_path = dir.join(format!(".tmp-{id}"));
-    std::fs::write(&tmp_path, bytes)?;
     let write_result = (|| -> Result<()> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         ensure_own_order(&tx, auth, order_id)?;
@@ -419,6 +417,10 @@ pub fn add_repair_attachment(
             |r| r.get(0),
         )?;
         ensure(exists, "工单不存在")?;
+        // 文件在事务提交之前写入最终位置：写入失败时事务回滚，提交失败时由外层清理文件。
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(&tmp_path, bytes)?;
+        std::fs::rename(&tmp_path, &final_path)?;
         tx.execute(
             "INSERT INTO repair_attachments(id,order_id,stage,rel_path,original_name,mime_type,size_bytes,note,uploaded_by,uploaded_at)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
@@ -451,18 +453,11 @@ pub fn add_repair_attachment(
             &id,
             &format!("{} {}（{} 字节）", stage.as_str(), file_name, bytes.len()),
         )?;
-        tx.commit()?;
-        if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            if let Ok(c) = pool.get() {
-                let _ = c.execute("DELETE FROM repair_attachments WHERE id=?1", [&id]);
-            }
-            return Err(AppError::msg(format!("保存附件文件失败: {e}")));
-        }
-        Ok(())
+        tx.commit().map_err(AppError::from)
     })();
     if write_result.is_err() {
         let _ = std::fs::remove_file(&tmp_path);
+        let _ = std::fs::remove_file(&final_path);
     }
     write_result.map(|_| id)
 }
@@ -516,6 +511,53 @@ pub fn preview_repair_attachment(
     Ok(full)
 }
 
+/// 原生预览所需的附件资料：沿用 `preview_repair_attachment` 的归属/路径校验与预览审计。
+pub fn repair_attachment_preview(
+    pool: &SqlitePool,
+    auth: &AuthContext,
+    order_id: &str,
+    attachment_id: &str,
+) -> Result<AttachmentPreview> {
+    let full = preview_repair_attachment(pool, auth, order_id, attachment_id)?;
+    let conn = pool.get()?;
+    let row = conn
+        .query_row(
+            "SELECT o.order_no, a.stage, a.original_name, a.mime_type, a.size_bytes, a.note,
+                    COALESCE(NULLIF(TRIM(u.display_name), ''), a.uploaded_by, '—'), a.uploaded_at
+             FROM repair_attachments a
+             JOIN repair_orders o ON o.id = a.order_id
+             LEFT JOIN users u ON u.id = a.uploaded_by
+             WHERE a.id=?1 AND a.order_id=?2",
+            params![attachment_id, order_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| AppError::msg("附件不存在或不属于当前工单"))?;
+    Ok(AttachmentPreview {
+        attachment_id: attachment_id.to_string(),
+        order_no: row.0,
+        stage: AttachmentStage::parse(&row.1).unwrap_or(AttachmentStage::IntakeAppearance),
+        original_name: row.2,
+        mime_type: row.3,
+        size_bytes: row.4,
+        note: row.5,
+        uploaded_by_name: row.6,
+        uploaded_at: row.7,
+        path: full.to_string_lossy().into_owned(),
+    })
+}
+
 /// 删除附件：仅管理员可删除，同时移除文件并写入审计与时间轴事件。
 pub fn delete_repair_attachment(
     pool: &SqlitePool,
@@ -542,9 +584,6 @@ pub fn delete_repair_attachment(
         "附件路径非法"
     )?;
     let full = root.join(&rel_path);
-    if full.exists() {
-        std::fs::remove_file(&full)?;
-    }
     tx.execute(
         "DELETE FROM repair_attachments WHERE id=?1 AND order_id=?2",
         params![attachment_id, order_id],
@@ -569,6 +608,10 @@ pub fn delete_repair_attachment(
         &format!("{} {} {}", stage_s, original_name, rel_path),
     )?;
     tx.commit()?;
+    // 只在数据库记录已成功提交、确实删除之后移除文件；删除文件失败不逆转已审计的业务结果。
+    if full.exists() {
+        let _ = std::fs::remove_file(&full);
+    }
     Ok(())
 }
 
@@ -5975,6 +6018,10 @@ pub fn clear_business_data(
     let backup = backup_now(pool)?;
     let mut conn = pool.get()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // 事务提交后只删除这次被清空工单名下的受管附件目录。
+    // 不能直接删除整个 attachments/repair：同一数据目录下可能并存多个数据库（测试、备份恢复等），
+    // 它们各自的工单附件并不属于本次清空范围。
+    let mut repair_ids_to_clean: Vec<String> = Vec::new();
 
     if scope.customers {
         if !scope.repairs
@@ -6055,6 +6102,13 @@ pub fn clear_business_data(
 
     // 删除顺序按外键依赖从子到父；未勾选的模块不做任何修改。
     if scope.repairs {
+        {
+            let mut stmt = tx.prepare("SELECT id FROM repair_orders")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                repair_ids_to_clean.push(row?);
+            }
+        }
         tx.execute("UPDATE repair_orders SET warranty_id=NULL, parent_order_id=NULL", [])?;
         tx.execute("DELETE FROM repair_logs", [])?;
         tx.execute("DELETE FROM repair_part_usages", [])?;
@@ -6142,6 +6196,24 @@ pub fn clear_business_data(
         &format!("清空范围：{labels}"),
     )?;
     tx.commit()?;
+    if scope.repairs {
+        // 附件走文件系统存储，不属于数据库事务；清空维修数据提交成功后再清理受管目录。
+        // 仅删除本次被清空的工单自己的目录，其他数据库/工单的附件不受影响。
+        let repair_root = db_base_dir(pool)?.join("attachments").join("repair");
+        for order_id in &repair_ids_to_clean {
+            if order_id.is_empty()
+                || order_id.contains('/')
+                || order_id.contains('\\')
+                || order_id.contains("..")
+            {
+                continue;
+            }
+            let dir = repair_root.join(order_id);
+            if dir.exists() {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
     Ok(backup)
 }
 
